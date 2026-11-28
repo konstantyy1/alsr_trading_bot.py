@@ -739,7 +739,14 @@ def test_live_and_backtest_book_the_same_result() -> tuple[bool, str]:
         src = replay.read_text(encoding="utf-8")
         # The replay must call the very same function; a hand-written spread
         # subtraction in backtest.py is exactly the bug being pinned.
-        uses_same = "net_r(open_signal" in src
+        #
+        # 2.8.0 moved the call into a settle() helper so several signals can be in
+        # flight at once. The check therefore looks for the import and a real call
+        # instead of one exact line, which broke on a pure refactor while the
+        # arithmetic itself was unchanged. It still fails if the call is missing.
+        uses_same = ("from lifecycle import" in src
+                     and "net_r(" in src
+                     and "net_r(sig" in src)
         where = "бектест кличе net_r"
     else:
         # Server layout: no tools folder. Nothing to inspect, so this half is not
@@ -994,6 +1001,90 @@ def test_entry_wait_covers_real_fills() -> tuple[bool, str]:
     return fits_most and not_forever, (f"вікно входу {ENTRY_WAIT_MIN} хв — "
                                        f"покриває найповільніший вхід (50), "
                                        f"але сигнал усе ще згорає")
+
+
+def test_expiry_measures_bar_time_not_scan_clock() -> tuple[bool, str]:
+    """A trade must expire on its own bar, never on the bar the scan happened to read.
+
+    Live case 2026-10-07: a trade with a 210-minute limit was stored as closed 15
+    minutes after it opened, at -0.09R, while the price went on to +1R. The cause was
+    measuring the deadline with clock(), which returns max(bar close, scan clock). The
+    scan clock is hours newer than the first replayed bar, so the trade expired on the
+    very first bar and was booked at a price from three hours earlier.
+
+    The test recreates that shape: many bars, a scan clock far ahead of them. The trade
+    must close on the bar where its own 210 minutes ran out, not on the first one.
+    """
+    created = datetime(2026, 10, 7, 8, 25, tzinfo=UTC)
+    sig = _signal(status="ACTIVE", created_at=created.isoformat(),
+                  side="BUY", entry_low=1.0995, entry_high=1.1005, trigger=1.1000,
+                  stop=1.0900, tp1=1.1200, max_hold_min=210)
+    # 60 bars of 5 minutes from the creation, drifting up but never near stop or target.
+    bars = [_c(int((created + timedelta(minutes=5 * (i + 1))).timestamp()),
+               1.1000, 1.1004, 1.0998, 1.1002) for i in range(60)]
+    # The scan clock is the last bar's close plus an hour - exactly the live situation.
+    now = datetime.fromtimestamp(bars[-1].t + 3600, tz=UTC)
+    event = advance(sig, bars, now)
+    if not event or event["status"] != "EXPIRED":
+        return False, f"немає EXPIRED: {event and event['status']}"
+    closed_at = datetime.fromtimestamp(event["ts"], tz=UTC)
+    minutes = (closed_at - created).total_seconds() / 60
+    # The bar where 210 minutes have passed is the 42nd one (210 / 5), so the exit must
+    # land there - not at minute 5 and not at the last bar.
+    on_time = 205 <= minutes <= 215
+    return on_time, f"закрито через {minutes:.0f} хв (мусить бути ~210, не 5 і не 300)"
+
+
+def test_week_close_ends_the_trade() -> tuple[bool, str]:
+    """A position must not be carried through the weekend shutdown.
+
+    The owner closed a trade by hand at about +1R on a Friday evening because the FX
+    week was ending. The bot had no notion of the weekly close, so it kept the trade
+    open across a 49-hour gap and later booked the Sunday open as if it were a market
+    exit. This test pins the rule: the bar that ends at Friday 22:00 London closes the
+    trade, and a Thursday 22:00 bar does not.
+    """
+    from lifecycle import _week_closing
+
+    def at(text: str) -> int:
+        return int(datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=UTC).timestamp())
+
+    friday_close = _week_closing(at("2026-11-27 21:55")) and _week_closing(at("2026-11-27 22:00"))
+    thursday_ok = not _week_closing(at("2026-11-26 22:00"))
+    morning_ok = not _week_closing(at("2026-11-27 09:00"))
+
+    # And it must actually close an ACTIVE trade with a WEEK_CLOSE exit.
+    created = datetime(2026, 11, 27, 20, 0, tzinfo=UTC)
+    sig = _signal(status="ACTIVE", created_at=created.isoformat(),
+                  max_hold_min=600, side="BUY")
+    bars = [_c(int((created + timedelta(minutes=5 * (i + 1))).timestamp()),
+               1.1000, 1.1001, 1.0999, 1.1000) for i in range(40)]
+    # Find the bar that ends at 22:00 London and feed everything up to it.
+    event = None
+    for i in range(1, len(bars) + 1):
+        event = advance(sig, bars[:i], datetime.fromtimestamp(bars[i - 1].t + 300, tz=UTC))
+        if event:
+            break
+    fired = bool(event) and event.get("exit_kind") == "WEEK_CLOSE"
+    return (friday_close and thursday_ok and morning_ok and fired,
+            f"п'ятниця 22:00 закриває={friday_close}, четвер не закриває={thursday_ok}, "
+            f"подія={event and event.get('exit_kind')}")
+
+
+def test_manual_close_is_a_status() -> tuple[bool, str]:
+    """A manual exit must be a recognised terminal status, not an open trade.
+
+    Without MANUAL_EXIT in TERMINAL the bot would keep managing a position the owner
+    already closed: it would keep saving it, keep sending stop-move messages, and keep
+    counting it in "open". It would also let the daily loss limit read a result that
+    was already replaced by the owner's real one.
+    """
+    from lifecycle import TERMINAL, OPEN_STATUSES
+
+    in_terminal = "MANUAL_EXIT" in TERMINAL
+    not_open = "MANUAL_EXIT" not in OPEN_STATUSES
+    return in_terminal and not_open, (
+        f"MANUAL_EXIT у TERMINAL={in_terminal}, не є відкритим={not_open}")
 
 
 def test_fill_is_announced() -> tuple[bool, str]:
@@ -1729,6 +1820,9 @@ TESTS = [
     ("Exit rule wording is unambiguous", test_exit_rule_wording_is_unambiguous),
     ("Unfilled signal is not a trade", test_unfilled_signal_is_not_a_trade),
     ("Entry wait covers real fills", test_entry_wait_covers_real_fills),
+    ("Expiry uses bar time, not scan clock", test_expiry_measures_bar_time_not_scan_clock),
+    ("Week close ends the trade", test_week_close_ends_the_trade),
+    ("Manual close is terminal", test_manual_close_is_a_status),
     ("Expiry time matches the decision", test_expiry_time_matches_the_decision),
     ("Card says it is a limit order", test_card_says_it_is_a_limit_order),
     ("Manual fill reports real risk", test_manual_fill_reports_real_risk),

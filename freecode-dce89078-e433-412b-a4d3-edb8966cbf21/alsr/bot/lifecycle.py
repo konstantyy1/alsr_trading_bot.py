@@ -29,7 +29,8 @@ ENTRY_WAIT_MIN = 60
 
 # Statuses that end a signal. TP1_HIT / TP2_HIT / TP3_HIT stay listed because signals
 # created by 2.6.x and earlier were stored with them and must keep counting as closed.
-TERMINAL = {"TP1_HIT", "TP2_HIT", "TP3_HIT", "SL_HIT", "CANCELLED", "EXPIRED", "UNDETERMINED"}
+TERMINAL = {"TP1_HIT", "TP2_HIT", "TP3_HIT", "SL_HIT", "CANCELLED", "EXPIRED",
+            "UNDETERMINED", "MANUAL_EXIT"}
 OPEN_STATUSES = ("WATCHLIST", "READY", "ACTIVE")
 # Statuses advance() will still follow. TP1_HIT and TP2_HIT are deliberately absent:
 # since 2.7.0 no target closes a trade, so a signal in one of those states was closed
@@ -43,6 +44,34 @@ def _parse(ts) -> datetime:
     if isinstance(ts, datetime):
         return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
     return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+
+
+# The FX week closes Friday 22:00 London time and reopens Sunday 22:00. Kept here
+# rather than imported from markettime so lifecycle stays free of that dependency,
+# and so the rule is visible next to the code that acts on it.
+_CLOSE_TZ = "Europe/London"
+
+
+def _week_closing(ts: int) -> bool:
+    """True when a bar closing at `ts` is the last one before the weekly shutdown.
+
+    A bar is "last before the closure" when the closure falls inside the bar's own
+    5-minute span or in the 5 minutes after it. Checking a window instead of an exact
+    minute matters because the week does not always end on the same bar: on some
+    Fridays the feed's last bar is 21:25, on others 22:25, and demanding an exact
+    22:00 stamp would miss every one of them. Without this the bot carried trades
+    across a 49-hour gap and booked the Sunday open as if it were a market exit.
+    """
+    from zoneinfo import ZoneInfo
+
+    at = datetime.fromtimestamp(ts, tz=ZoneInfo(_CLOSE_TZ))
+    # Friday 22:00 is the shutdown. Compare minutes-of-week so one test covers both
+    # the Friday close and the (unused, but harmless) Sunday reopen.
+    wd, minute = at.weekday(), at.hour * 60 + at.minute
+    if wd != 4:
+        return False
+    # The bar that ends between 21:55 and 22:05 is the one to close on.
+    return 21 * 60 + 55 <= minute <= 22 * 60 + 5
 
 
 def _atr_series(candles: list[Candle], period: int = ATR_PERIOD) -> list[float]:
@@ -153,6 +182,26 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
         return max(close, stamp)
 
     for c in relevant:
+        # The FX week ends Friday 22:00 London and reopens Sunday 22:00. A position
+        # still open at that moment cannot be held through it: the owner closes by
+        # hand, and the market is shut - no bar, no stop, no trailing. Leaving the
+        # trade open meant the bot carried it across a 49-hour data gap and then
+        # booked whatever the Sunday open happened to be, including the weekend gap
+        # the owner never traded. He asked for this directly after closing a trade at
+        # +1R on a Friday evening.
+        #
+        # The exit price is the close of the last bar before the closure, which is the
+        # best information anyone has at that moment. Only ACTIVE trades are closed;
+        # a signal still waiting for its entry is left to its own 60-minute window.
+        if state == "ACTIVE" and _week_closing(c.t + 300):
+            return {"event": {"status": "MANUAL_EXIT", "price": c.c, "ts": c.t + 300,
+                              "note": ("Закрито перед закриттям ринку (п'ятниця 22:00 за Лондоном): "
+                                       "тримати позицію через вихідні не можна."),
+                              "exit_kind": "WEEK_CLOSE", "r_at_exit": round(to_r(c.c), 2)},
+                    "stop": stop, "best_r": best_r,
+                    "kind": _exit_kind(stop, entry, original_stop),
+                    "moved": stop != original_stop, "filled": entry_event}
+
         if state == "READY":
             touched = (c.l <= signal["entry_high"]) if is_buy else (c.h >= signal["entry_low"])
             if not touched:
@@ -193,7 +242,17 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
         # Time limit is checked before the stop on the same bar, so a trade that has
         # run out of time is closed at the bar it expired on instead of being carried
         # through every later bar in the feed.
-        if clock(c) - created_dt > timedelta(minutes=max_hold):
+        #
+        # The deadline is measured on BAR time, never on the scan clock. Using the scan
+        # clock here was a real defect: the replay starts from the first bar after the
+        # signal was created, and the scan clock is always hours later than that bar,
+        # so the very first bar already looked "expired" and the trade was booked at
+        # the close of a candle from three hours earlier. On 2026-10-07 a trade that
+        # ran its full 210 minutes was recorded as closed 15 minutes after entry at
+        # -0.09R, and the owner's manual +1R exit was overwritten by that number.
+        # An unfilled signal still has to expire when the feed goes stale, so that case
+        # is handled after the loop, where the scan clock is the honest reference.
+        if datetime.fromtimestamp(c.t + 300, tz=timezone.utc) - created_dt > timedelta(minutes=max_hold):
             return {"event": {"status": "EXPIRED", "price": c.c, "ts": c.t + 300,
                               "note": f"Максимальний час утримання {max_hold} хв вичерпано.",
                               "exit_kind": "TIME", "r_at_exit": round(to_r(c.c), 2)},
@@ -255,6 +314,22 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
                     if trail_price < stop:
                         clamped = max(trail_price, c.c)
                         stop = clamped if clamped < stop - 1e-9 else stop
+
+    if state == "ACTIVE" and relevant:
+        # A filled trade that never reached its own time limit in the bars we have
+        # still has to be closed once the scan clock says its holding window is over.
+        # Without this the bar-time deadline above could keep a trade open forever
+        # when the feed stops updating - and the live service does hit stale feeds.
+        # The price is the last bar that actually exists, which is the honest one: no
+        # later price was ever seen, so none can be claimed.
+        last = relevant[-1]
+        if clock(last) - created_dt > timedelta(minutes=max_hold):
+            return {"event": {"status": "EXPIRED", "price": last.c, "ts": last.t + 300,
+                              "note": f"Максимальний час утримання {max_hold} хв вичерпано.",
+                              "exit_kind": "TIME", "r_at_exit": round(to_r(last.c), 2)},
+                    "stop": stop, "best_r": best_r,
+                    "kind": _exit_kind(stop, entry, original_stop),
+                    "moved": stop != original_stop, "filled": entry_event}
 
     if state == "READY":
         # The loop can end with the signal still waiting when the feed has no more

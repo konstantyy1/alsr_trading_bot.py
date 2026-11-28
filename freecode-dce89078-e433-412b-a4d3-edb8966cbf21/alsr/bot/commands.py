@@ -23,6 +23,7 @@ HELP_TEXT = "\n".join([
     "<b>Сценарії й результат</b>",
     "/setups — відкриті сценарії",
     "/took [ціна] — я зайшов вручну, веди цю угоду",
+    "/closed [ціна] — я закрив вручну, запиши мій реальний вихід",
     "/stats — статистика і відсоток виграшів",
     "/history — останні сигнали",
     "/why — чому останнє рішення таке",
@@ -150,6 +151,9 @@ def handle_command(store: Store, text: str) -> str:
     if cmd == "/took":
         return _cmd_took(store, text, now)
 
+    if cmd in ("/closed", "/close"):
+        return _cmd_closed(store, text, now)
+
     if cmd == "/history":
         recent = store.list_signals(limit=12)
         if not recent:
@@ -261,6 +265,118 @@ def _cmd_took(store: Store, text: str, now) -> str:
     if outside:
         lines += ["", "⚠️ Ціна далеко від зони плану. Всі R рахуються від твоєї ціни "
                       f"{price:.5f}, тому стоп {float(sig['stop']):.5f} дає {r_now:.0f} pips ризику."]
+    lines += ["", f"<sub>{notify._esc(sig['id'])}</sub>"]
+    return "\n".join(lines)
+
+
+def _cmd_closed(store: Store, text: str, now) -> str:
+    """Record the exit the owner actually made, and book R from that price.
+
+    Why this exists. On 2026-11-27 the owner closed a trade by hand at 22:00 Friday
+    with about +1R, because the FX week was ending. The bot knew nothing about the
+    manual exit, so at the next scan it wrote its own "closed by time" at the close of
+    a bar from ten minutes after the entry - booking -0.09R for a trade that had made
+    +1R. From that moment every number in the journal was wrong: win rate, profit
+    factor, expectancy, the daily loss limit and the dashboard all read from a result
+    that never happened.
+
+    The bot cannot see the account, so the only honest way to know the real exit is to
+    be told. Here it is: /closed 1.09580 or /closed 1.09580 1.1.
+
+    What is recorded:
+      * exit_kind MANUAL, so manual exits can be told apart from stop and time exits
+        in every later report - and excluded from "the bot's own edge" if needed;
+      * r_result from the real price, through net_r(), the same function the backtest
+        uses;
+      * the original bot resolution is kept under "bot_resolution", so a manual entry
+        can be corrected later without losing what the machine thought.
+    """
+    parts = (text or "").strip().split()
+    price: float | None = None
+    if len(parts) > 1:
+        try:
+            price = float(parts[1].replace(",", "."))
+        except ValueError:
+            return ("Не зрозумів ціну. Приклад: <code>/closed 1.09580</code>\n"
+                    "Можна додати результат у R: <code>/closed 1.09580 1.1</code>")
+
+    open_now = [s for s in store.list_signals(statuses=["ACTIVE", "READY"], limit=10)]
+    if not open_now:
+        return "Зараз немає відкритої угоди, яку можна закрити."
+
+    # The newest open trade is the one being closed. A trade that never filled is
+    # also closed here, but as CANCELLED: the price never reached the zone, so no
+    # position existed and no result may be invented.
+    sig = sorted(open_now, key=lambda s: s.get("created_at") or "")[-1]
+
+    entry = float(sig.get("fill_price") or sig.get("entry_price")
+                  or (float(sig["entry_high"]) if sig["side"] == "BUY" else float(sig["entry_low"])))
+    stop = float(sig["stop"])
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return "У цього сигналу нульовий ризик — закрити його неможливо. Перевір стоп."
+
+    if price is None:
+        # No price given: take the market quote, but say so plainly. The owner can
+        # always repeat the command with an explicit price.
+        try:
+            snap = build_snapshot()
+            price = float(snap.quote.mid)
+            source = "за ринковою ціною"
+        except Exception:  # noqa: BLE001 - never block a close on the feed
+            return ("Не бачу ринкової ціни. Вкажи її явно: "
+                    "<code>/closed 1.09580</code>")
+    else:
+        source = "вказана тобою"
+
+    if sig.get("status") == "READY":
+        updated = dict(sig)
+        updated["status"] = "CANCELLED"
+        updated["resolution"] = {
+            "status": "CANCELLED", "price": entry, "ts": int(now.timestamp()),
+            "note": "Закрито вручну до входу — угода не відкривалась.",
+            "exit_kind": "MANUAL_NO_ENTRY",
+        }
+        updated["bot_resolution"] = sig.get("resolution")
+        updated["resolved_at"] = now.isoformat()
+        updated["r_result"] = 0.0
+        updated["updated_at"] = now.isoformat()
+        store.save_signal(updated)
+        store.log("info", "manual", f"{sig['id']} закрито вручну до входу")
+        return (f"<b>⚪ Сигнал закрито без угоди</b>\n"
+                f"Ціна не зайшла в зону входу, тому позиції не було. "
+                f"Результат 0.00R — це не перемога й не поразка.")
+
+    from lifecycle import net_r
+
+    event = {
+        "status": "MANUAL_EXIT", "price": round(price, 5), "ts": int(now.timestamp()),
+        "note": f"Закрито вручну на {price:.5f} ({source}).",
+        "exit_kind": "MANUAL",
+    }
+    updated = dict(sig)
+    updated["status"] = "MANUAL_EXIT"
+    updated["resolution"] = event
+    updated["bot_resolution"] = sig.get("resolution")
+    updated["bot_r_result"] = sig.get("r_result")
+    updated["resolved_at"] = now.isoformat()
+    updated["r_result"] = net_r(sig, round(price, 5))
+    updated["manual_exit_price"] = round(price, 5)
+    updated["manual_exit_at"] = now.isoformat()
+    updated["updated_at"] = now.isoformat()
+    store.save_signal(updated)
+    store.log("info", "manual", f"{sig['id']} закрито вручну на {price:.5f} → {updated['r_result']:+.2f}R")
+
+    pips = (price - entry) / 0.0001 * (1 if sig["side"] == "BUY" else -1)
+    was = sig.get("r_result")
+    lines = [
+        "<b>✅ Закриття записано</b>",
+        f"{sig['side']} · вхід <b>{entry:.5f}</b> → вихід <b>{price:.5f}</b> "
+        f"({pips:+.1f} pips)",
+        f"Результат: <b>{updated['r_result']:+.2f}R</b>",
+    ]
+    if was is not None and abs(float(was) - updated["r_result"]) > 0.005:
+        lines.append(f"<i>Бот рахував {float(was):+.2f}R — тепер журнал показує твою ціну.</i>")
     lines += ["", f"<sub>{notify._esc(sig['id'])}</sub>"]
     return "\n".join(lines)
 
