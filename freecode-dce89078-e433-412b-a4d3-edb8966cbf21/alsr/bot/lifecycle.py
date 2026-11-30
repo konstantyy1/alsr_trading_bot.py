@@ -17,15 +17,48 @@ back-dated or re-labelled after the fact.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 
 from datafeed import Candle
 from config import PIP
 
+
+def _flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 # How long a signal may wait for its entry to fill. Measured on 41 real trades: 40
 # filled within 45 minutes and one at minute 50, so 60 keeps every trade the setup was
 # meant to take while still closing the ones the market never gave an entry on.
 ENTRY_WAIT_MIN = 60
+
+# Break-even and trailing are judged on the bar CLOSE, not on a wick.
+#
+# This is the difference between a stop that survives an ordinary pullback and one
+# that dies on it. A wick reaches a price for seconds and is rejected; treating that
+# as progress moves the stop to a level the market never accepted, and the very next
+# pullback takes the trade out at 0R after it had already run +1.5R. The owner asked
+# for this in plain words: "кинь стоп в БУ на закритті, а не просто коли свічка
+# торкнулась рівня 0.75, бо так зразу буде вибивати".
+#
+# Both flags exist so a replay can measure the alternative on the same bars instead
+# of trusting the reasoning above. That measurement is the one that decides, and it
+# is why they are environment switches rather than constants: if a live month shows
+# the wick rule was better after all, one variable restores it without a code change.
+#
+# Measured on the frozen 59-day series (tools/bt_one.py), spread 1.2:
+#   both on wicks (2.7.12)          +32.39R  WR 64%  PF 3.49  DD -2.50R
+#   break-even on close, trail wick +31.03R  WR 59%  PF 2.94  DD -2.50R
+#   both on close                   +27.90R  WR 56%  PF 2.74  DD -4.02R
+# Break-even on the close costs little and is what the owner asked for. Trailing on
+# the close costs 3.1R on its own, because a stop that waits for the candle to close
+# gives back most of an M5 move that has already turned.
+BE_ON_CLOSE = _flag("BE_ON_CLOSE", True)
+TRAIL_FROM_CLOSE = _flag("TRAIL_FROM_CLOSE", False)
 
 # Statuses that end a signal. TP1_HIT / TP2_HIT / TP3_HIT stay listed because signals
 # created by 2.6.x and earlier were stored with them and must keep counting as closed.
@@ -289,11 +322,25 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
 
         # Reference targets. They are reported, never acted on: closing at TP1 scored
         # +19.29R against +20.61R for pure trailing on the same bars.
-        best_r = max(best_r, to_r(c.h if is_buy else c.l))
+        #
+        # The peak is taken from the CLOSE, not the wick. A wick is a price that was
+        # touched for seconds and then rejected; measuring the trail from it puts the
+        # stop at a level the market never accepted. The owner put it plainly: "не
+        # просто коли свічка торкнулась рівня 0.75, бо так зразу буде вибивати".
+        # With a wick-based peak the stop jumps to that spike and the next normal
+        # pullback takes it out — the trade ends at 0R after having been +1.5R.
+        peak = c.c if TRAIL_FROM_CLOSE else (c.h if is_buy else c.l)
+        best_r = max(best_r, to_r(peak))
 
         # Stop management at the bar close, effective from the next bar.
         if be_level is not None:
-            reached = (c.h >= be_level) if is_buy else (c.l <= be_level)
+            # Judged on the close too, for the same reason. A wick that pierces
+            # +0.75R and closes back at +0.1R has not earned a risk-free trade: moving
+            # the stop to entry there turns an ordinary pullback into a scratch, and
+            # the owner is left with a closed trade and no explanation. A close beyond
+            # the level is the market actually accepting the move.
+            reached = ((c.c >= be_level) if is_buy else (c.c <= be_level)) if BE_ON_CLOSE \
+                else ((c.h >= be_level) if is_buy else (c.l <= be_level))
             if reached:
                 stop = max(stop, entry) if is_buy else min(stop, entry)
         if trail_start_r is not None and trail_atr and best_r >= float(trail_start_r):

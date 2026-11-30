@@ -515,7 +515,12 @@ def news_ahead_for_trade(sig: dict, events: list[dict], now: datetime,
         cand.append((t, title, top, str(e.get("currency"))))
     if not cand:
         return None
-    cand.sort()
+    # Several releases share one timestamp constantly — NFP, the unemployment rate and
+    # average hourly earnings all land at 14:30. Sorting by time alone then picked
+    # whichever title came first alphabetically ("Average Hourly Earnings"), so the
+    # owner was told to move the stop to break-even while the payrolls print, which is
+    # the one release that needs the trade closed. Order by time, then by severity.
+    cand.sort(key=lambda x: (x[0], not x[2]))
     when, title, top, cur = cand[0]
     mins = int((when - now).total_seconds() // 60)
 
