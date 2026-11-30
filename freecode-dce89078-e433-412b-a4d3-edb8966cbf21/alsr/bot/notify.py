@@ -5,7 +5,7 @@ bot can never repeat the same notice. Delivery is restricted to one chat id.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import urllib.error
 import urllib.parse
@@ -444,6 +444,135 @@ def _fill_of(sig: dict) -> float:
     return float(sig["entry_high"] if str(sig.get("side", "")).upper() == "BUY" else sig["entry_low"])
 
 
+# Releases that historically move EUR/USD enough to jump a stop: the ones that decide
+# the rate path on either side. Kept separate from markettime.HIGH_IMPACT_WORDS, which
+# also catches PMI and retail sales — those block new entries but are too routine to
+# justify telling the owner to close a running trade.
+TOP_TIER_WORDS = (
+    "non-farm", "nonfarm", "nfp", "payroll", "unemployment rate",
+    "cpi", "consumer price", "core inflation", "pce",
+    "interest rate", "rate decision", "fomc", "federal funds",
+    "monetary policy decision", "ecb governing council", "ecb press conference",
+    "gdp",
+)
+
+
+def is_top_tier(title: str) -> bool:
+    low = str(title or "").lower()
+    return any(w in low for w in TOP_TIER_WORDS)
+
+
+def news_ahead_for_trade(sig: dict, events: list[dict], now: datetime,
+                         warn_min: int, urgent_min: int) -> dict | None:
+    """The next EUR/USD release that matters while this position is open.
+
+    Returns None when nothing relevant is due before the trade's own time limit.
+    Three levels, and the action differs for each:
+
+      top   — NFP, CPI, rate decision, GDP: a 20-60 pip spike is normal, and the stop
+              sits closer than that. Close the trade before it, don't try to be clever.
+      high  — everything else markettime treats as high impact (PMI, retail sales):
+              move the stop to break-even, keep the trade.
+      watch — the same releases while still far away: a heads-up only, no action.
+
+    The position's own deadline is the horizon: a release after the trade has already
+    closed on time cannot hurt it, and warning about it would be noise.
+    """
+    if not events:
+        return None
+    entry = _fill_of(sig)
+    stop = float(sig.get("stop") or entry)
+    stop_now = float(sig.get("trail_stop") or stop)
+    at_be = abs(stop_now - entry) < 1e-9
+
+    # Horizon: now + the remaining holding time. max_hold_min is a cap from creation.
+    created = _dt(sig.get("created_at"))
+    if created is not None and created.tzinfo is None:
+        # A record written before timestamps carried an offset would otherwise raise
+        # TypeError when compared with a tz-aware release time, which would break the
+        # whole warning loop for every trade in the list.
+        created = created.replace(tzinfo=timezone.utc)
+    horizon = now
+    if created is not None:
+        cap = int(sig.get("max_hold_min") or 240)
+        horizon = created + timedelta(minutes=cap)
+    if horizon <= now:
+        return None
+
+    cand = []
+    for e in events:
+        t = e.get("time_utc")
+        if t is None or t <= now or t > horizon:
+            continue
+        if str(e.get("currency")) not in ("EUR", "USD"):
+            continue
+        title = str(e.get("title") or "")
+        top = is_top_tier(title)
+        # markettime's own gate decides what "high impact" means for entries; reuse it
+        # so the warning can never disagree with the rule that blocks new trades.
+        if not top and str(e.get("impact")) != "high":
+            continue
+        cand.append((t, title, top, str(e.get("currency"))))
+    if not cand:
+        return None
+    cand.sort()
+    when, title, top, cur = cand[0]
+    mins = int((when - now).total_seconds() // 60)
+
+    if top and mins <= warn_min:
+        level, action = "top", "close"
+    elif top and mins <= warn_min * 6:
+        level, action = "top", "prepare"
+    elif mins <= urgent_min:
+        level, action = "high", "breakeven"
+    elif mins <= 120:
+        # Far enough that nothing has to be done yet, but the owner asked to be told
+        # plainly about anything that can move EUR/USD while his trade is open. This
+        # used to fall through as "none", which the scan skipped, so a PMI an hour and
+        # a half ahead produced no message at all — the warning existed only in theory.
+        level, action = "watch", "watch"
+    else:
+        # Beyond two hours it is not news about *this* trade yet: the position may be
+        # closed on its own long before then. Staying silent here is what keeps the
+        # warning worth reading when it does arrive.
+        return None
+
+    # A stop already at break-even cannot lose money, so the urgent instruction to move
+    # it is pointless — but the warning still has to reach the owner, because a spike can
+    # take out a break-even stop and end a perfectly good trade.
+    if level == "high" and at_be:
+        action = "watch"
+
+    return {"at": when, "title": title, "currency": cur, "mins": mins,
+            "tier": "top" if top else "high", "level": level, "action": action,
+            "at_be": at_be}
+
+
+def news_ahead_note(sig: dict, ahead: dict) -> str:
+    """Plain-language instruction for a release due while the trade is still open.
+
+    Deliberately concrete: "move to break-even" and "close" are different acts and the
+    owner has seconds to choose between them, so the price and the time are both named.
+    """
+    entry = _fill_of(sig)
+    when = ahead["at"]
+    what = f"{ahead['title']} ({ahead['currency']})"
+    mins = ahead["mins"]
+    if ahead["action"] == "close":
+        return (f"Закрий угоду до релізу — {mins} хв.\n"
+                f"О {warsaw_clock(when)} за Варшавою — {what}, через {mins} хв.\n"
+                f"Це реліз, який рухає EUR/USD на 20-60 pips за секунди, а стоп стоїть "
+                f"ближче. Краще вийти за поточною ціною, ніж ловити прослизання.")
+    if ahead["action"] == "breakeven":
+        return (f"Переведи стоп у беззбиток до релізу.\n"
+                f"О {warsaw_clock(when)} за Варшавою — {what}, через {mins} хв.\n"
+                f"Постав стоп на ціну входу {_f5(entry)}. Угоду не закривай: це не той "
+                f"реліз, щоб жертвувати прибутком, але й не той, щоб віддавати ризик.")
+    return (f"Попереду {what} о {warsaw_clock(when)} за Варшавою (через {mins} хв).\n"
+            f"Стоп зараз {_f5(float(sig.get('trail_stop') or sig.get('stop') or 0))}. "
+            f"Нічого робити не треба — це попередження.")
+
+
 def format_update(sig: dict, note: str, label: str | None = None) -> str:
     """A state change on an open signal, short enough to read as a notification.
 
@@ -543,7 +672,11 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
         _esc(note),
         *[f"<i>{_esc(p)}</i>" for p in plan],
         "",
-        f"<sub>{warsaw_clock(_dt(sig['updated_at'] or sig['created_at']))} · <code>{sig['id']}</code></sub>",
+        # .get(), not [], because records written by 2.7.0 and earlier carry no
+        # updated_at at all. The news warning renders older open trades too, and a
+        # KeyError here escaped into run_scan and killed the whole cycle — the same
+        # failure mode as the trail_stop bug.
+        f"<sub>{warsaw_clock(_dt(sig.get('updated_at')) or _dt(sig.get('created_at')))} · <code>{sig['id']}</code></sub>",
     ]
     return "\n".join([line for line in lines if line])
 

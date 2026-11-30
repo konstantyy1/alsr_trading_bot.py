@@ -253,6 +253,49 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             if not usable:
                 store.log("warn", "news", "Календар недоступний — нові входи заблоковано до відновлення фіду.")
 
+            # 2b) A release due while a position is still open.
+            #
+            # New entries are already blocked around high-impact events, but an open
+            # trade was never warned about them: the trade was entered before the
+            # blackout began, and then a spike could take the stop out while it was
+            # already in profit. This is the one warning that can save a good trade,
+            # so it runs on every cycle, not only when a new signal is considered.
+            #
+            # Deduplicated per trade, release and action, so the same release produces
+            # at most one "move to break-even" and one "close" notice.
+            if send and telegram_ready(store):
+                open_now_news = store.list_signals(statuses=list(OPEN_STATUSES), limit=10)
+            else:
+                open_now_news = []
+            if open_now_news:
+                for sig in open_now_news:
+                    if sig.get("status") not in ("READY", "ACTIVE", "TP1_HIT", "TP2_HIT"):
+                        continue
+                    # Only a live position: READY means the limit has not filled, so
+                    # there is nothing to protect yet.
+                    if sig.get("status") == "READY":
+                        continue
+                    try:
+                        ahead = notify.news_ahead_for_trade(
+                            sig, stored_events, now,
+                            ENV.data.news_blackout_before_min,
+                            ENV.data.news_blackout_after_min,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        store.log("warn", "news", f"news-ahead {sig.get('id')}: {exc}")
+                        continue
+                    if not ahead or ahead["action"] == "none":
+                        continue
+                    key = (f"newsahead:{sig['id']}:"
+                           f"{int(ahead['at'].timestamp())}:{ahead['action']}")
+                    outcome, err = _send_once(
+                        store, key, "signal_update",
+                        notify.format_update(sig, notify.news_ahead_note(sig, ahead),
+                                             label="⚠️ новини"),
+                        sig.get("id"),
+                    )
+                    _tally(result, outcome, err)
+
             # 3) Decide.
             todays = _today_signals(store, now)
             daily_r = sum((s.get("r_result") or 0) for s in todays if s.get("resolved_at"))
