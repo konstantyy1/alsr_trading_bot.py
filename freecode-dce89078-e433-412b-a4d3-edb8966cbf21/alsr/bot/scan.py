@@ -301,7 +301,8 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             # 5) Scheduled messages, then commands. Both are idempotent: each
             # notification is claimed by a date key and each command by update id.
             if send and telegram_ready(store):
-                _scheduled_briefings(store, snap, frames, session, risk, stored_events, now, result, levels)
+                _scheduled_briefings(store, snap, frames, session, risk, stored_events, now, result, levels,
+                                     decision={"verdict": result.verdict, "details": result.details})
                 _release_pending_commands(store, result)
 
             store.set_state(last_ok_at=now.isoformat(), last_error=None)
@@ -381,7 +382,7 @@ def _release_pending_commands(store: Store, result: ScanResult) -> None:
 
 def _scheduled_briefings(store: Store, snap: Snapshot, frames: dict, session, risk,
                           events: list[dict], now: datetime, result: ScanResult,
-                          levels=None) -> None:
+                          levels=None, decision: dict | None = None) -> None:
     """Morning brief, evening summary, and a heartbeat when nothing else was sent.
 
     All three already had formatters but nothing ever called them, so the terminal
@@ -423,19 +424,44 @@ def _scheduled_briefings(store: Store, snap: Snapshot, frames: dict, session, ri
             sent_any = True
 
     if not sent_any:
-        # Three quiet check-ins a day, at session opens. A heartbeat is skipped when
-        # any other message went out recently, so a morning brief is never followed
-        # two minutes later by a "no signals" note.
+        # One report per hour, on the hour, plus the three session opens. The hourly
+        # check-in replaced the old three-a-day silent check-ins: the owner asked to
+        # see the pair's state every hour, and separate session notes on top of that
+        # would just repeat the same numbers twice inside one hour.
         block = None
-        if local.hour == 8:
-            block, label = f"{day_key}-0800", "London відкривається"
-        elif local.hour == 13:
-            block, label = f"{day_key}-1300", "NY / overlap початок"
-        elif local.hour == 18:
-            block, label = f"{day_key}-1800", "Вечірній зріз"
-        quiet = _quiet_for_minutes(store, 55, now)
+        label = ""
+        if local.minute < ENV.poll_interval_min:
+            block, label = f"{day_key}-{local.hour:02d}", "Годинний звіт"
+        elif local.hour == 8 and local.minute < 20:
+            block, label = f"{day_key}-0800-open", "London відкривається"
+        elif local.hour == 13 and local.minute < 20:
+            block, label = f"{day_key}-1300-open", "NY / overlap початок"
+
+        quiet = _quiet_for_minutes(store, 40, now)
         if block and quiet and store.state().get("heartbeat_sent") != block:
-            text = notify.format_brief(snap, frames, session, risk, events, f"{label} — сигналів немає", levels=levels)
+            if label == "Годинний звіт":
+                from api import stats_payload
+
+                open_now = store.list_signals(statuses=list(OPEN_STATUSES), limit=10)
+                last_dec = store.list_decisions(1)
+                text = notify.format_hourly(
+                    snap, frames, session, risk, events,
+                    open_signals=open_now,
+                    stats=stats_payload(store),
+                    decision=last_dec[0] if last_dec else decision,
+                    now=now,
+                    next_scan_min=ENV.poll_interval_min,
+                    scan_health="дані свіжі" if snap.quality.status == "VERIFIED" else snap.quality.status,
+                )
+            else:
+                # Pass the open positions in: the label says "немає сигналів", which
+                # reads as "nothing is happening", while a trade may be running and
+                # needing its stop moved.
+                text = notify.format_brief(
+                    snap, frames, session, risk, events,
+                    f"{label} — сигналів немає", levels=levels,
+                    open_signals=store.list_signals(statuses=list(OPEN_STATUSES), limit=5),
+                )
             outcome, err = _send_once(store, f"beat:{block}", "heartbeat", text, at=now)
             _tally(result, outcome, err)
             if outcome == "sent":
@@ -540,9 +566,18 @@ def _advance_open(sig: dict, state_now: dict, store: Store, now: datetime,
         # No early return: a fast move can fill the trade and reach break-even inside
         # the same scan. Returning here swallowed the break-even instruction - the
         # stop was saved at entry and the owner was never told to move it.
-        if "trail_stop" not in patch:
-            return
+        # The guard that used to sit here tested patch and then fell through to the
+        # line that dereferences patch["trail_stop"], so it protected nothing. The
+        # real guard is below, before the step is measured.
     old_stop = sig.get("trail_stop") or sig["stop"]
+    # A trade that is open and whose best_r moved, but whose stop has not moved yet,
+    # reaches here without a trail_stop key. Reading it directly raised KeyError
+    # inside run_scan, which aborts the whole cycle: the hourly report, news refresh
+    # and every later signal in the same scan were silently lost. A bar that merely
+    # sets a new high without reaching the next stop level is the most common bar
+    # there is, so this happened constantly.
+    if "trail_stop" not in patch:
+        return
     step_pips = abs(patch["trail_stop"] - float(old_stop)) / PIP
     # Break-even is the exception to the distance filter: the owner must move the
     # stop even if the step looks small, because the trade stops losing money there.

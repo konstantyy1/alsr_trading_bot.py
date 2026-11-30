@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 import json as _json
 
-from markettime import warsaw_clock, warsaw_str
+from markettime import WAW, warsaw_clock, warsaw_str
 
 API = "https://api.telegram.org"
 MAX_LEN = 3900
@@ -259,30 +259,49 @@ def _exit_plan_lines(sig: dict) -> list[str]:
 
 
 def _entry_wait_lines(sig: dict) -> list[str]:
-    """Say plainly that this is a limit order and whether the entry is still ahead.
+    """Say plainly that this is a limit order, whether the entry is still ahead, and
+    until when.
 
     The live case that caused the confusion: the card showed a zone, the price sat
     2.3 pips above it, and "Вхід: 1.09373 – 1.09457" read like "buy somewhere in here
     now". Nothing said the order only fills if price comes BACK down. The reader went
     in immediately at market, the planned limit never filled, and the bot closed a
     signal the owner thought was his open trade.
+
+    The expiry is named as a clock time because the order sits in the broker, not in
+    the bot. "тримати 45–240 хв" is a holding window for a filled trade; it is not an
+    instruction when to pull an unfilled limit, and the reader had to compute it.
     """
     started = sig.get("quote_at_creation")
     low, high = sig.get("entry_low"), sig.get("entry_high")
     if started is None or low is None or high is None:
         return ["<i>Це лімітна заявка: вхід відкриється, коли ціна дійде до зони.</i>"]
+
+    # Same constant lifecycle uses to cancel an unfilled signal. Imported lazily so
+    # notify stays free of a cycle: lifecycle imports nothing from here.
+    try:
+        from lifecycle import ENTRY_WAIT_MIN
+    except Exception:  # pragma: no cover - only if the module layout changes
+        ENTRY_WAIT_MIN = 60
+    created = _dt(sig.get("created_at"))
+    expiry = ""
+    if created is not None:
+        from datetime import timedelta
+
+        expiry = f" Лімітка діє до {warsaw_clock(created + timedelta(minutes=ENTRY_WAIT_MIN))} за Варшавою."
+
     started = float(started)
     out = []
     if low <= started <= high:
-        out.append("<i>Ціна вже в зоні — вхід можна відкривати зараз.</i>")
+        out.append(f"<i>Ціна вже в зоні — вхід можна відкривати зараз.{expiry}</i>")
     else:
         away = abs(started - (high if started > high else low)) / 0.0001
         where = "вище" if started > high else "нижче"
         edge = high if started > high else low
         out.append(f"<i>⚠️ Це лімітна заявка, а не «купити зараз». Ціна на момент сигналу "
                    f"{_f5(started)} — {away:.1f} pips {where} зони. Вхід відкриється лише "
-                   f"тоді, коли ціна повернеться до {_f5(edge)}. Зайшов раніше за цією "
-                   f"ціною — це інша угода, і тобі слід сказати про це боту.</i>")
+                   f"тоді, коли ціна повернеться до {_f5(edge)}.{expiry} Якщо до того часу "
+                   f"не зайшло — зніми ордер, бот напише.</i>")
     return out
 
 
@@ -475,6 +494,12 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
     # a trade is open, so it is shown on every update rather than only at the start.
     res = sig.get("resolution") or {}
     kind = str(res.get("exit_kind") or "")
+    # Records written before 2.7.1 carry no exit_kind at all, only the sentence in the
+    # note. Without this they never reach the NO_ENTRY branch below, so the owner was
+    # told "скасовано" with no instruction to pull his order — which is the one case
+    # where an action is still pending. Recognise them by the text they do have.
+    if not kind and status == "CANCELLED" and "Вхід не активовано" in str(res.get("note") or ""):
+        kind = "NO_ENTRY"
     stop_now = sig.get("trail_stop")
     closed = status in ("SL_HIT", "CANCELLED", "EXPIRED", "UNDETERMINED", "TP1_HIT", "TP2_HIT", "TP3_HIT")
     plan = []
@@ -496,7 +521,13 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
         elif kind == "BE":
             plan.append("Закрив беззбиток — нульовий результат.")
         elif kind == "NO_ENTRY":
-            plan.append("Ціна не зайшла в зону входу — сигнал згорів, нічого не відкривалось.")
+            # The owner trades these by hand: he places a limit order when the card
+            # arrives and keeps it until something tells him otherwise. The old text
+            # said only "nothing was opened", which is true of the bot and false of
+            # his account — his limit was still sitting in the market, unhedged and
+            # invisible. Name the action. The note above already explains why there
+            # was no entry, so only the action is added here.
+            plan.append("Зніми лімітний ордер, якщо він ще стоїть — вікно входу закрилось.")
     elif status == "ACTIVE" and sig.get("trail_start_r") is not None:
         # Direction-neutral on purpose: for a SELL the stop travels downwards, so any
         # wording built on "above"/"below" would be wrong half the time. Skipped when
@@ -574,8 +605,18 @@ def format_calendar(events: list[dict], now: datetime, limit: int = 10) -> str:
     return "\n".join(lines)
 
 
-def format_brief(snap, frames, session, news, events, label: str, levels=None) -> str:
-    """Session summary designed to be read on a phone, without opening the terminal."""
+def format_brief(snap, frames, session, news, events, label: str, levels=None,
+                 open_signals: list[dict] | None = None) -> str:
+    """Session summary designed to be read on a phone, without opening the terminal.
+
+    `open_signals` matters more than it looks. The label this is sent under is
+    "… — сигналів немає", and without a block about positions already open that
+    sentence is read as "nothing is happening at all". The owner had an open trade
+    and every session note kept telling him there were no signals; the break-even
+    instruction had been lost to a crash hours earlier, so he had no way to know the
+    stop still needed moving. A position in flight is reported before the market
+    context, because it is the only part that needs an action.
+    """
     q = snap.quote
     now = snap.generated_at
 
@@ -598,6 +639,27 @@ def format_brief(snap, frames, session, news, events, label: str, levels=None) -
         + (" · killzone" if getattr(session, "in_killzone", False) else ""),
         f"Новинний ризик: {news.level}",
     ]
+
+    # An open trade is the only line here that asks for something. It goes above the
+    # market context, and it says where the stop stands so the owner can compare it
+    # with his own order without opening anything.
+    if open_signals:
+        block = ["", "<b>Відкриті угоди</b>"]
+        for s in open_signals[:3]:
+            side = "BUY" if str(s.get("side")) == "BUY" else "SELL"
+            entry = float(s.get("fill_price") or s.get("trigger") or 0)
+            stop = float(s.get("trail_stop") or s.get("stop") or 0)
+            risk = abs(entry - float(s.get("stop") or entry)) or 1e-9
+            live_r = 0.0
+            if q is not None and entry:
+                move = (q.mid - entry) if side == "BUY" else (entry - q.mid)
+                live_r = move / risk
+            at_be = abs(stop - entry) < 1e-9
+            stop_txt = "стоп у беззбитку" if at_be else f"стоп {_f5(stop)}"
+            block.append(f"• {side} {_f5(entry)} → <b>{live_r:+.2f}R</b> · {stop_txt}")
+            if at_be:
+                block.append("  <i>перевір, що в брокера стоп справді на вході</i>")
+        lines += block
 
     if levels:
         pick: dict[str, object] = {}
@@ -740,6 +802,124 @@ def format_daily(day: str, signals: list[dict], equity: float, start_equity: flo
         lines += ["", f"Без входу: {cancelled} — ціна не зайшла в зону, угода не відкривалась."]
     lines += ["", "<i>Віртуальний облік. Реальні накази не надсилались.</i>"]
     return "\n".join(lines)
+
+
+def format_hourly(snap, frames, session, news, events, *, open_signals: list[dict],
+                  stats: dict, decision: dict | None, now: datetime,
+                  next_scan_min: int, scan_health: str) -> str:
+    """The once-an-hour check-in: where the market is, what is holding, what is next.
+
+    Written for a phone in a few glances, and deliberately honest about absence:
+    "no signal" is reported together with the reason, because a quiet channel is
+    indistinguishable from a broken one without it. Every number here comes from the
+    same objects the live engine uses - nothing is recomputed for display.
+    """
+    q = snap.quote
+    local = now.astimezone(WAW)
+
+    if q is None:
+        price_line = "⛔ <b>Ціна недоступна</b>"
+    else:
+        price_line = (f"Ціна <b>{_f5(q.mid)}</b> · спред {_g(q.spread_pips)} pips"
+                      f"{'' if getattr(q, 'live', True) else ' (остання відома)'}")
+
+    quality = {
+        "VERIFIED": "✅ дані свіжі",
+        "STALE": "⚠️ дані застаріли",
+        "INSUFFICIENT": "⚠️ даних замало",
+        "UNAVAILABLE": "⛔ даних немає",
+    }.get(str(snap.quality.status), str(snap.quality.status))
+
+    struct = (f"H4 {frames['H4'].structure} · H1 {frames['H1'].structure} · "
+              f"M15 {frames['M15'].structure} · M5 {frames['M5'].structure}")
+    atr = getattr(frames["M15"], "atr", 0) / 0.0001
+    rsi = getattr(frames["M15"], "rsi14", 50.0)
+
+    kill = f" · {session.killzone_label}" if getattr(session, "in_killzone", False) else ""
+    lines = [
+        f"🕐 <b>Годинний звіт · {local:%H:%M}</b>",
+        f"EUR/USD · сесія <b>{session.active}</b> ({session.quality}){kill}",
+        "",
+        price_line,
+        quality,
+        "",
+        f"<b>Структура</b> {struct}",
+        f"ATR M15 {atr:.1f} pips · RSI M15 {rsi:.0f}",
+        _news_badge(f"{news.level}: {news.reason}"),
+    ]
+
+    # --- what is holding right now -----------------------------------------
+    if open_signals:
+        lines += ["", "<b>Відкриті угоди</b>"]
+        for s in open_signals[:3]:
+            side = "BUY" if str(s.get("side")) == "BUY" else "SELL"
+            entry = float(s.get("fill_price") or s.get("trigger") or 0)
+            stop = float(s.get("trail_stop") or s.get("stop") or 0)
+            risk = abs(entry - float(s.get("stop") or entry)) or 1e-9
+            live_r = 0.0
+            if q is not None and entry:
+                move = (q.mid - entry) if side == "BUY" else (entry - q.mid)
+                live_r = move / risk
+            be = "стоп у беззбитку" if abs(stop - entry) < 1e-9 else f"стоп {_f5(stop)}"
+            lines.append(f"• {side} {_f5(entry)} → зараз <b>{live_r:+.2f}R</b> · {be}")
+    else:
+        lines += ["", "Відкритих угод немає."]
+
+    # --- the day so far -----------------------------------------------------
+    res = stats.get("results", {})
+    sample = stats.get("sample", {})
+    if sample.get("closed"):
+        lines += [
+            "",
+            f"<b>Облік</b> {sample['closed']} угод · {res.get('total_r'):+.2f}R"
+            + (f" · вінрейт {res['win_rate_pct']}%" if res.get("win_rate_pct") is not None else ""),
+            f"Капітал {stats['equity']['now']:.2f} USD (віртуально)",
+        ]
+    else:
+        lines += ["", "Облік: ще немає закритих угод."]
+
+    # --- why the bot is silent ---------------------------------------------
+    if decision:
+        verdict = str(decision.get("verdict", ""))
+        details = [str(d) for d in (decision.get("details") or [])][:2]
+        if verdict == "SIGNAL":
+            head = "🟡 Є активний сигнал — дивись картку вище."
+        elif verdict == "BLOCKED":
+            head = "⛔ Входи заблоковані:"
+        else:
+            head = "⚪ Сигналу немає:"
+        lines += ["", f"<b>Чому зараз {verdict.lower()}</b>", head]
+        lines += [f"• {_esc(d)}" for d in details]
+
+    # --- what is coming -----------------------------------------------------
+    ahead = [e for e in events if e["time_utc"] >= now][:3]
+    high = [e for e in ahead if e["impact"] == "high"]
+    if high:
+        lines += ["", "<b>Далі high-impact</b>"]
+        lines += [f"• через {_mins(e['time_utc'], now)} · {_esc(e['title'])} ({e['currency']})" for e in high]
+    elif ahead:
+        lines += ["", "<b>Далі в календарі</b>"]
+        lines += [f"• через {_mins(e['time_utc'], now)} · {_esc(e['title'])} ({e['currency']}, {e['impact']})"
+                  for e in ahead]
+    else:
+        lines += ["", "Подій у календарі більше немає."]
+
+    lines += [
+        "",
+        f"<i>Дані: {scan_health}. Наступний скан через ~{next_scan_min} хв.</i>",
+        "<i>Це віртуальний облік, не наказ брокеру. Команди: /now /why /stats</i>",
+    ]
+    return "\n".join(lines)
+
+
+def _mins(when: datetime, now: datetime) -> str:
+    delta = int((when - now).total_seconds() // 60)
+    if delta <= 0:
+        return "кілька хвилин"
+    if delta < 60:
+        return f"{delta} хв"
+    hours, minutes = divmod(delta, 60)
+    return f"{hours} год {minutes} хв" if minutes else f"{hours} год"
 
 
 def _dt(value) -> datetime | None:
