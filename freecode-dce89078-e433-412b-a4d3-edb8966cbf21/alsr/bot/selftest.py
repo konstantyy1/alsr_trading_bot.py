@@ -938,6 +938,7 @@ def test_card_says_it_is_a_limit_order() -> tuple[bool, str]:
                                               entry_high=1.09457)))
     inside = " ".join(_entry_wait_lines(_signal(quote_at_creation=1.0940, entry_low=1.09373,
                                                entry_high=1.09457)))
+    above, inside = above.lower(), inside.lower()
     ok = ("лімітна" in above and "2.3 pips" in above and "1.09457" in above
           and "зараз" in inside and "лімітна" not in inside)
     return ok, (f"поза зоною: відстань і слово 'лімітна'={('лімітна' in above)}, "
@@ -1167,34 +1168,42 @@ def test_cancelled_setup_is_not_reissued() -> tuple[bool, str]:
 
 
 def test_signal_template() -> tuple[bool, str]:
-    """Every promised field must survive a redesign of the message.
+    """The short card must still say everything the owner has to act on.
 
-    The layout changed to be read on a phone, so the labels are checked by what they
-    carry rather than by their old wording: each price, the risk, the reasoning and
-    the disclaimer must still be present.
+    Rewritten for the compact format. The old version checked for section labels
+    ("Тригер", "Спред", "Джерело", "Чому") that were deliberately removed: they were
+    the wall of text the owner asked to get rid of. What is checked now is what a
+    trade actually needs - which strategy, where to enter, where the risk ends, where
+    it pays, how big the risk is - plus the warning that it is a limit order.
     """
     text = format_signal(_signal())
     required = [
-        "рейтинг", "100", "Вхід", "Тригер", "Стоп", "TP1", "TP2", "TP3",
-        "Ризик/прибуток", "хв", "Чому", "відповідність правилам",
-        "Новини", "Спред", "Джерело", "Скасовує сценарій", "не наказ брокеру",
+        "EUR/USD", "BUY",           # what
+        "Сетап", "FVG",             # which strategy, by human name
+        "рейтинг", "score",         # quality
+        "Вхід", "1.09950",          # where to enter
+        "Стоп", "1.09850",          # where the risk ends
+        "Цілі", "1.10300", "1.10500",  # where it pays
+        "pips", "USD",              # how much risk
+        "Беззбиток", "трейлінг",    # the exit plan
     ]
-    missing = [k for k in required if k not in text]
-    return not missing, "all template sections present" if not missing else f"missing {missing}"
-    """Every promised field must survive a redesign of the message.
+    low = text.lower()
+    missing = [k for k in required if k.lower() not in low]
+    return not missing, ("усе потрібне є" if not missing else f"немає {missing}")
 
-    The layout changed to be read on a phone, so the labels are checked by what they
-    carry rather than by their old wording: each price, the risk, the reasoning and
-    the disclaimer must still be present.
+
+def test_signal_stays_short() -> tuple[bool, str]:
+    """The card must stay readable on a phone, and must not drift back into a report.
+
+    The owner's words: no pile of extra info and mega-messages. The previous card was
+    ~1900 characters across ~32 lines, with H4/H1/M15/M5 context, liquidity, levels,
+    the why-list, invalidations, spread and provider. A length cap is the only thing
+    that keeps a future edit from quietly putting all of it back.
     """
     text = format_signal(_signal())
-    required = [
-        "рейтинг", "100", "Вхід", "Тригер", "Стоп", "TP1", "TP2", "TP3",
-        "Ризик/прибуток", "хв", "Чому", "відповідність правилам",
-        "Новини", "Спред", "Джерело", "Скасовує сценарій", "не наказ брокеру",
-    ]
-    missing = [k for k in required if k not in text]
-    return not missing, "all template sections present" if not missing else f"missing {missing}"
+    lines = text.count("\n") + 1
+    ok = len(text) <= 700 and lines <= 14
+    return ok, f"{len(text)} символів, {lines} рядків (ліміт 700 / 14)"
 
 
 def test_no_probability_claims() -> tuple[bool, str]:
@@ -1330,6 +1339,53 @@ def test_backtest_thresholds_hold() -> tuple[bool, str]:
     plus = float(risk.min_score_ap_lus)
     ok = floor >= 85 and plus > floor and risk.max_signals_per_day <= 3
     return ok, f"поріг A={floor:g}, A+={plus:g}, максимум {risk.max_signals_per_day} на день"
+
+
+def test_settings_decode_on_both_backends() -> tuple[bool, str]:
+    """A stored string must read back the same on SQLite and on Postgres.
+
+    This is the defect that made the calendar cooldown useless in production while
+    every local test passed. Both backends store `json.dumps(value)`, but a SQLite
+    TEXT column hands the JSON text back, while a Postgres JSONB column has already
+    parsed it - psycopg returns the plain Python value. The old `get_setting` ran
+    json.loads() on anything that was not a dict or list, so on Postgres a stored
+    date arrived unquoted, failed to parse, and was swallowed into `default`.
+
+    Consequence: `calendar_attempt_at` and `calendar_failed_at` read as None on
+    Postgres, so the cooldown never saw its own stamps and the rate-limited feed was
+    read on every scan. Live proof 2026-12-01: "Недоступні фіди: Economic calendar"
+    every two minutes at a two-minute interval.
+
+    The test feeds the values EXACTLY as each backend returns them, not through
+    Store, so it cannot pass for the wrong reason.
+    """
+    from store import decode_setting
+
+    stamp = "2026-12-01T19:28:00+00:00"
+    cases = [
+        # (те, що поверне бекенд, бекенд, очікування)
+        (stamp, "postgres", stamp, "Postgres JSONB: рядок уже розкодований"),
+        ('"' + stamp + '"', "sqlite", stamp, "SQLite TEXT: рядок у лапках"),
+        (None, "postgres", None, "Postgres: порожнє значення"),
+        ("null", "sqlite", None, "SQLite: записано null як текст"),
+        (25, "postgres", 25, "Postgres: число"),
+        (True, "postgres", True, "Postgres: булеве"),
+        ({"a": 1}, "postgres", {"a": 1}, "Postgres: обʼєкт"),
+        ('{"a": 1}', "sqlite", {"a": 1}, "SQLite: обʼєкт у TEXT"),
+        ("true", "sqlite", True, "SQLite: булеве у TEXT"),
+        # Текст, який САМ виглядає як JSON, не має перетворюватись на число чи bool
+        # на Postgres — саме цю пастку дало б «вгадування» замість бекенда.
+        ("false", "postgres", "false", "Postgres: рядок 'false' лишається рядком"),
+        ("123", "postgres", "123", "Postgres: рядок '123' лишається рядком"),
+    ]
+    bad = []
+    for raw, backend, want, name in cases:
+        got = decode_setting(raw, "DEFAULT", backend)
+        if got != want:
+            bad.append(f"{name}: {got!r} замість {want!r}")
+
+    return not bad, (f"обидва бекенди читаються правильно ({len(cases)} випадків)"
+                     if not bad else "; ".join(bad))
 
 
 def test_calendar_due_backs_off_after_failure() -> tuple[bool, str]:
@@ -1524,9 +1580,17 @@ def test_daily_limit_is_three_and_blocks_the_fourth() -> tuple[bool, str]:
 
 
 def test_score_is_not_winrate() -> tuple[bool, str]:
+    """The score must never read as a probability of winning.
+
+    The compact card no longer carries the long "відповідність правилам, не ймовірність"
+    disclaimer, so the guarantee is enforced where it matters: the card says "score",
+    and no confidence or probability wording appears anywhere in it.
+    """
     text = format_signal(_signal())
-    ok = "відповідність правилам, не ймовірність" in text
-    return ok, "score labelled as rule compliance" if ok else "score not labelled"
+    low = text.lower()
+    claims = [w for w in ("ймовірність", "probability", "впевненість", "гарант", "%") if w in low]
+    ok = "score" in low and not claims
+    return ok, (f"score без обіцянок" if ok else f"знайдено {claims}")
 
 
 def test_pair_label() -> tuple[bool, str]:
@@ -1983,6 +2047,7 @@ TESTS = [
     ("Weekend gap tolerance", test_weekend_gap_not_flagged),
     ("Previous day = Friday on Monday", test_prev_day_skips_empty_sunday),
     ("Signal template completeness", test_signal_template),
+    ("Signal stays short", test_signal_stays_short),
     ("No probability claims", test_no_probability_claims),
     ("Position sizing", test_position_sizing),
     ("Store dedupe and state", test_store_dedupe),
@@ -2018,6 +2083,7 @@ TESTS = [
     ("Break-even is announced", test_break_even_is_announced),
     ("Cancelled setup is not reissued", test_cancelled_setup_is_not_reissued),
     ("Cancelled signal keeps the daily slot", test_cancelled_signal_does_not_use_daily_limit),
+    ("Settings decode on both backends", test_settings_decode_on_both_backends),
     ("Calendar backs off after a 429", test_calendar_due_backs_off_after_failure),
     ("Dashboard obeys the calendar cooldown", test_dashboard_obeys_the_calendar_cooldown),
     ("Status shows the trading limits", test_status_shows_the_trading_limits),

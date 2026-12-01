@@ -293,80 +293,100 @@ def _entry_wait_lines(sig: dict) -> list[str]:
     started = float(started)
     out = []
     if low <= started <= high:
-        out.append(f"<i>Ціна вже в зоні — вхід можна відкривати зараз.{expiry}</i>")
+        out.append(f"<i>Ціна в зоні — вхід можна відкривати зараз.{expiry}</i>")
     else:
         away = abs(started - (high if started > high else low)) / 0.0001
         where = "вище" if started > high else "нижче"
         edge = high if started > high else low
-        out.append(f"<i>⚠️ Це лімітна заявка, а не «купити зараз». Ціна на момент сигналу "
-                   f"{_f5(started)} — {away:.1f} pips {where} зони. Вхід відкриється лише "
-                   f"тоді, коли ціна повернеться до {_f5(edge)}.{expiry} Якщо до того часу "
-                   f"не зайшло — зніми ордер, бот напише.</i>")
+        out.append(f"<i>⚠️ Лімітна заявка, не «купити зараз»: ціна {_f5(started)}, "
+                   f"{away:.1f} pips {where} зони. Вхід — коли повернеться до "
+                   f"{_f5(edge)}.{expiry}</i>")
     return out
 
 
-def format_signal(sig: dict) -> str:
-    """One signal, readable on a phone in a couple of glances.
+def _setup_name(code) -> str:
+    """Human name for a setup code, so the reader sees the strategy, not a constant.
 
-    The order is deliberate: what to do, at what price, where the risk is, and where
-    it ends. Context and reasoning come after, because they are read once and the
-    prices are read every few minutes. Emoji carry the state so the eye can skip
-    straight to the row it needs.
+    The signal stores codes like FVG_PULLBACK. Printing the raw code was safe but
+    useless: the owner asked to see WHICH strategy produced the trade. The mapping
+    lives in signals.py (one source of truth for the engine too), and an unknown
+    code falls back to the code itself rather than to a blank.
     """
-    ctx = sig.get("context", {})
+    raw = str(code or "").strip()
+    if not raw:
+        return "—"
+    try:
+        from signals import SETUP_NAMES
+
+        return SETUP_NAMES.get(raw, raw)
+    except Exception:  # pragma: no cover - only if the module layout changes
+        return raw
+
+
+def _news_short(raw: str) -> str:
+    """One honest line about news, or nothing at all.
+
+    The full badge explained the calendar state in a sentence. In a short card that
+    is wasted space when the answer is simply "clear", so the quiet case prints
+    nothing and only a real warning survives.
+    """
+    text = str(raw or "").strip()
+    code, _, reason = text.partition(":")
+    code = code.strip().upper()
+    reason = reason.strip()
+    if code in ("", "NONE") or (code == "NONE" and not reason):
+        return ""
+    if code == "UNKNOWN":
+        return "❔ Новини: календар недоступний"
+    if code == "ELEVATED":
+        return f"⚠️ Новини: {_esc(reason)}" if reason else "⚠️ Новини: підвищений ризик"
+    if code == "BLOCKED":
+        return f"⛔ Новини: {_esc(reason)}" if reason else "⛔ Новини: вхід заборонено"
+    return f"⚠️ Новини: {_esc(text)}"
+
+
+def format_signal(sig: dict) -> str:
+    """One signal, short enough to read on a lock screen.
+
+    The previous card printed every field the engine computed: H4/H1/M15/M5 context,
+    liquidity, levels, why-list, invalidations, spread, provider, position note. That
+    is four screens on a phone, and the two numbers the owner acts on - where to enter
+    and where the stop is - were buried in the middle of it. The owner asked for the
+    opposite: only what matters, the setup named, no wall of text.
+
+    So the card is now an instruction, not a report:
+      what and which setup -> where to enter -> where the risk ends -> where it pays.
+    Everything that was cut is still stored on the signal and still visible in the
+    dashboard; nothing is lost, it is just no longer pushed into the chat.
+    """
     pos = sig.get("position_size", {})
     side = str(sig.get("side", "")).upper()
     arrow = "🟢 BUY" if side == "BUY" else "🔴 SELL"
-    status = str(sig.get("status", ""))
-    status_icon = {
-        "READY": "🟡 готовий",
-        "ACTIVE": "🔵 в угоді",
-        "TP1_HIT": "✅ TP1 узято",
-        "TP2_HIT": "✅ TP2 узято",
-        "WATCHLIST": "👀 спостереження",
-        "STOPPED": "🛑 стоп",
-        "CANCELLED": "⚪ скасовано",
-        "EXPIRED": "⌛ прострочено",
-    }.get(status, status)
-    tp3 = _f5(sig["tp3"]) if sig.get("tp3") else "—"
+    setup = _setup_name(sig.get("setup"))
 
     lines = [
         f"<b>{_esc(_pair(sig['symbol']))} · {arrow}</b>",
-        f"{status_icon} · рейтинг <b>{sig['grade']}</b> · {sig['score']}/100",
-        f"{warsaw_clock(_dt(sig['created_at']))} за Варшавою · сесія {_esc(sig['session'])}",
+        f"Сетап: <b>{_esc(setup)}</b>",
+        f"Рейтинг <b>{sig['grade']}</b> · score {sig['score']}/100 · "
+        f"{warsaw_clock(_dt(sig['created_at']))} за Варшавою",
         "",
-        "<b>Ціни</b>",
-        f"┌ Вхід: <b>{_f5(sig['entry_low'])} – {_f5(sig['entry_high'])}</b>",
-        f"├ Тригер: <b>{_f5(sig['trigger'])}</b>",
-        f"├ Стоп: <b>{_f5(sig['stop'])}</b>  (−{sig['risk_pips']} pips)",
-        f"├ TP1: <b>{_f5(sig['tp1'])}</b>  (+{_pips_text(sig['trigger'], sig['tp1'])} pips)",
-        f"├ TP2: <b>{_f5(sig['tp2'])}</b>  (+{_pips_text(sig['trigger'], sig['tp2'])} pips)",
-        f"└ TP3: <b>{tp3}</b>",
+        f"<b>Вхід {_f5(sig['entry_low'])} – {_f5(sig['entry_high'])}</b>",
+        f"Стоп <b>{_f5(sig['stop'])}</b> (−{_g(sig.get('risk_pips'), '—')} pips) · "
+        f"ризик {_g(pos.get('risk_amount'), '—')} USD",
+        f"Цілі: {_f5(sig['tp1'])} / {_f5(sig['tp2'])}"
+        + (f" / {_f5(sig['tp3'])}" if sig.get("tp3") else ""),
         "",
-        f"<b>Ризик/прибуток 1:{sig['rr']}</b> · тримати {sig['expected_hold_min']}–{sig['max_hold_min']} хв",
-        *(_entry_wait_lines(sig)),
-        *(_exit_plan_lines(sig)),
-        f"Позиція {pos.get('lots', 0)} lot · ризик {pos.get('risk_amount', 0)} USD",
-        "",
-        "<b>Чому</b> <i>(score — відповідність правилам, не ймовірність)</i>",
-        f"{_esc(ctx.get('h4', '—'))} · {_esc(ctx.get('h1', '—'))}",
-        f"{_esc(ctx.get('m15', '—'))}",
-        f"M5: {_esc(ctx.get('m5', '—'))}",
-        f"Ліквідність: {_esc(ctx.get('liquidity', '—'))}",
-        f"Рівні: {_esc(ctx.get('levels', '—'))}",
-        "",
-        *[f"• {_esc(w)}" for w in sig.get("why", [])],
-        "",
-        f"{_news_badge(sig.get('news_risk', ''))}",
-        f"Спред: {sig['spread_at_creation']} pips (припущення) · ціна на момент сигналу {_f5(sig['quote_at_creation'])}",
-        f"Джерело: {_esc(sig['provider'])} · <code>{sig['id']}</code>",
+        # The one non-obvious thing about the plan, in a line: this is a limit order,
+        # and where the stop goes once the trade has earned it.
+        *_entry_wait_lines(sig),
+        f"<i>Беззбиток на +{_g(sig.get('break_even_at_r'), '0.75')}R, далі трейлінг. "
+        f"TP — орієнтири.</i>",
     ]
 
-    cancel = [*sig.get("cancel_rules", []), *sig.get("invalidations", [])]
-    if cancel:
-        lines += ["", "<b>Скасовує сценарій</b>", *[f"• {_esc(w)}" for w in cancel]]
-
-    lines += ["", "<i>Аналітика, не наказ брокеру. Виконання вручну.</i>"]
+    news = _news_short(sig.get("news_risk", ""))
+    if news:
+        lines.append(news)
+    lines.append(f"<code>{sig['id']}</code>")
     return "\n".join(lines)
 
 

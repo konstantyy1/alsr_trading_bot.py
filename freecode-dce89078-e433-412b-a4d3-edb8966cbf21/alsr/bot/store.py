@@ -92,6 +92,46 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_a
 _LOOP = threading.Lock()
 
 
+def decode_setting(value, default, backend: str = "sqlite"):
+    """Turn a stored settings value back into Python, for BOTH backends.
+
+    The two backends store the same `json.dumps(value)` string in columns of
+    different types, and that difference is the whole bug:
+
+      * SQLite keeps the JSON TEXT, so `json.loads` is needed to unwrap it;
+      * Postgres stores it in JSONB, which parses the JSON on the way in, so
+        psycopg hands back an already-decoded Python value - str, int, bool,
+        dict, list or None - and calling json.loads on it again is wrong.
+
+    The old code ran json.loads() on anything that was not a dict or list, so on
+    Postgres a stored date arrived as 2026-12-01T19:28:00+00:00 with no quotes,
+    failed to parse, and was swallowed into `default`. Every string setting read as
+    None on Postgres. That is not cosmetic: `calendar_attempt_at` and
+    `calendar_failed_at` are strings, so the calendar cooldown never saw its own
+    stamps and the rate-limited feed was read on every single scan - exactly the 429
+    loop the cooldown was added to stop. Local tests passed because SQLite decodes
+    correctly; production stayed broken because it runs Postgres. Live proof
+    2026-12-01: "Недоступні фіди: Economic calendar" every two minutes.
+
+    So the backend decides, rather than guessing from the value. Guessing is wrong
+    in a way that is easy to miss: a stored string "false" would come back as the
+    boolean False, and a stored "123" as the number 123 - the same unwrapping that
+    fixed dates would silently corrupt text settings.
+    """
+    if backend == "postgres":
+        # Already decoded by psycopg's JSONB support: this IS the value. A stored
+        # null arrives as None here, and must stay None - returning `default` would
+        # make an explicitly cleared setting look like a missing one, which is the
+        # difference between "no pause recorded" and "pause cleared".
+        return value
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
 class Store:
     """Small storage facade. Both backends expose the same methods."""
 
@@ -367,13 +407,7 @@ class Store:
             row = cur.fetchone()
         if not row:
             return default
-        value = row["value"]
-        if isinstance(value, (dict, list)):
-            return value
-        try:
-            return json.loads(value)
-        except (TypeError, json.JSONDecodeError):
-            return default
+        return decode_setting(row["value"], default, self.backend)
 
     def set_setting(self, key: str, value) -> None:
         self.init()
