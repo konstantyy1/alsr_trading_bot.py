@@ -15,7 +15,7 @@ from lifecycle import OPEN_STATUSES, positions_summary
 from markettime import news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
-VERSION = "2.8.0"
+VERSION = "2.8.2"
 _started_at = datetime.now(timezone.utc)
 
 # A snapshot costs 4-5 upstream requests, so cache it briefly for the dashboard.
@@ -33,22 +33,40 @@ def _calendar_self_heal(store: Store, now) -> str | None:
     """Try to populate an empty calendar, at most once per cooldown.
 
     Returns a short honest note when the fetch could not happen.
+
+    This path is a second door onto the same rate-limited host, and it has to obey
+    the same rules as the scanner (`scan.calendar_due`): one read per refresh
+    window, and a longer pause after a refusal. Bypassing that was the whole defect
+    in 2.8.1 - a dashboard kept open in a browser could hammer the feed while the
+    scanner was politely backing off, and neither of them knew about the other.
     """
+    from scan import calendar_due
+
     last = _CAL_FETCH["at"]
     wait = CAL_COOLDOWN_SEC - (time.time() - last)
     if last and wait > 0:
         return f"Календар підтягнеться після наступного скану (ліміт запитів до фіду, ще {int(wait // 60) + 1} хв)."
+    # The scanner's own stamps are the shared source of truth, so a browser refresh
+    # cannot make the next scheduled scan hit the feed again.
+    if not calendar_due(store, now):
+        return "Календар оновлюється за розкладом — наступна спроба після паузи, щоб не впертися в ліміт фіду."
+
     _CAL_FETCH["at"] = time.time()
     try:
         from newsfeed import fetch_calendar
 
         fresh, status = fetch_calendar()
     except Exception as exc:  # noqa: BLE001
+        store.set_setting("calendar_attempt_at", now.isoformat())
+        store.set_setting("calendar_failed_at", now.isoformat())
         return f"Календар недоступний: {exc}"
+    store.set_setting("calendar_attempt_at", now.isoformat())
     if not status.ok:
+        store.set_setting("calendar_failed_at", now.isoformat())
         if "429" in str(status.error or ""):
             return "Безкоштовний календар тимчасово обмежив запити (HTTP 429). Події зʼявляться після наступного скану."
         return f"Календар недоступний: {status.error}"
+    store.set_setting("calendar_failed_at", None)
     if fresh:
         store.save_events(fresh)
         # Share the fetch time with the scanner so a dashboard refresh does not make

@@ -69,6 +69,15 @@ def handle_command(store: Store, text: str) -> str:
             f"Останній запуск: {_fmt_iso(state.get('last_run_at'))}",
             f"Останній успіх: {_fmt_iso(state.get('last_ok_at'))}",
             f"Запусків сьогодні: {state.get('runs_today', 0)}",
+            "",
+            "<b>Правила</b>",
+            f"Ризик: {ENV.risk.risk_percent:.2f}% на угоду",
+            f"Угод на день: {ENV.risk.max_signals_per_day}",
+            f"Одночасно: {ENV.risk.max_open_setups}",
+            f"Денний ліміт збитку: {ENV.risk.daily_loss_limit_r}R",
+            f"Поріг score: {ENV.risk.min_score_ready:g}",
+            f"Скан: кожні ~{ENV.poll_interval_min} хв",
+            f"Звіти в Telegram: {'увімкнено' if ENV.enable_briefings else 'вимкнено (тільки угоди)'}",
         ]
         if state.get("last_error"):
             lines.append(f"\nОстання помилка: {notify._esc(state['last_error'])}")

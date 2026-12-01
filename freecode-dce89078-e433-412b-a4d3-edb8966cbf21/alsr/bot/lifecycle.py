@@ -18,6 +18,7 @@ back-dated or re-labelled after the fact.
 from __future__ import annotations
 
 import os
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 
 from datafeed import Candle
@@ -59,6 +60,38 @@ ENTRY_WAIT_MIN = 60
 # gives back most of an M5 move that has already turned.
 BE_ON_CLOSE = _flag("BE_ON_CLOSE", True)
 TRAIL_FROM_CLOSE = _flag("TRAIL_FROM_CLOSE", False)
+
+# Structural trailing: put the stop under the last confirmed swing on the higher
+# timeframes instead of a fixed ATR distance behind the peak.
+#
+# ATR trailing measures how far price has travelled and then follows it down at a
+# constant distance. Structure measures where price actually turned and puts the stop
+# behind that turn, so a move that keeps making higher lows is ridden further: the stop
+# only tightens when a new swing forms, not on every tick of the peak.
+#
+# A swing is a bar whose high is above `strength` neighbours on BOTH sides, so it is
+# confirmed only `strength` bars later. Using the unconfirmed bar would place the stop
+# at a level the market had not yet validated.
+STRUCTURE_TRAIL = _flag("STRUCTURE_TRAIL", False)
+# How many bars on each side confirm a swing. 2 = a 5-bar fractal.
+STRUCTURE_STRENGTH = int(os.environ.get("STRUCTURE_STRENGTH", "2") or 2)
+# Structure trailing only starts once the trade is this far in profit, so an early
+# wiggle cannot pull the stop to a level that is worse than the original risk.
+STRUCTURE_FROM_R = float(os.environ.get("STRUCTURE_FROM_R", "1.0") or 1.0)
+# The stop must never sit closer than this to price. A swing high right above entry
+# would otherwise park the stop a few pips away and get hit by noise.
+STRUCTURE_MIN_PIPS = float(os.environ.get("STRUCTURE_MIN_PIPS", "3.0") or 3.0)
+# ...and never closer than this to the peak, measured in R. This is the setting that
+# decides whether a big move can be held. A swing is a local turn; on its own it can
+# sit three pips below price while the trade is +2R, so the first normal pullback ends
+# it. Measured: pure structure scored +10.35R against +31.03R for ATR, because 22 of
+# 50 trades were stopped at a level the market had barely left. Requiring the stop to
+# stay at least this many R behind the peak is what lets a 4-5R move actually run.
+STRUCTURE_MIN_R = float(os.environ.get("STRUCTURE_MIN_R", "1.5") or 1.5)
+
+# Fixed target in R. 0 = off (trail the trade, the published behaviour). Any positive
+# value closes the trade at that many R instead, measured on the bar CLOSE.
+FIXED_TP_R = float(os.environ.get("FIXED_TP_R", "0") or 0)
 
 # Statuses that end a signal. TP1_HIT / TP2_HIT / TP3_HIT stay listed because signals
 # created by 2.6.x and earlier were stored with them and must keep counting as closed.
@@ -107,6 +140,41 @@ def _week_closing(ts: int) -> bool:
     return 21 * 60 + 55 <= minute <= 22 * 60 + 5
 
 
+def _structural_stop(candles: list[Candle], upto: int, is_buy: bool,
+                     strength: int = 2, price: float | None = None) -> float | None:
+    """The last CONFIRMED swing that a stop can hide behind, as of bar `upto`.
+
+    A swing high is a bar whose high beats `strength` neighbours on both sides, so it
+    is only knowable `strength` bars later. This function therefore ignores the most
+    recent `strength` bars entirely - the ones whose right side is not yet formed.
+
+    For a BUY the stop goes below a swing LOW, for a SELL above a swing HIGH. When
+    `price` is given, only swings on the correct side of it qualify: a "swing high"
+    that already sits under the current price is no longer structure above the trade,
+    and using it would place a sell stop below the market - an order that would fire
+    instantly and mean nothing.
+    """
+    if upto < 2 * strength + 1:
+        return None
+    last = upto - strength          # first bar whose right side is fully formed
+    best: float | None = None
+    for i in range(strength, last):
+        c = candles[i]
+        if is_buy:
+            if all(candles[i - j].l > c.l and candles[i + j].l > c.l
+                   for j in range(1, strength + 1)):
+                if price is not None and c.l >= price:
+                    continue
+                best = c.l          # most recent qualifying low wins
+        else:
+            if all(candles[i - j].h < c.h and candles[i + j].h < c.h
+                   for j in range(1, strength + 1)):
+                if price is not None and c.h <= price:
+                    continue
+                best = c.h          # most recent qualifying high wins
+    return best
+
+
 def _atr_series(candles: list[Candle], period: int = ATR_PERIOD) -> list[float]:
     """Wilder ATR per bar, same formula the backtest used.
 
@@ -150,8 +218,15 @@ def entry_price_of(signal: dict) -> float:
     return signal["entry_high"] if signal["side"] == "BUY" else signal["entry_low"]
 
 
-def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None) -> dict:
+def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
+                    m15: list[Candle] | None = None,
+                    h1: list[Candle] | None = None) -> dict:
     """Replay one signal against closed M5 bars.
+
+    `m15` and `h1` are optional and used only by structural trailing. The trade is
+    still judged and stopped on M5 - that never changes - but the level the stop hides
+    behind comes from the timeframe where the swing actually formed. Without them
+    structure falls back to M5 swings.
 
     Returns {"event": resolution or None, "stop": current stop, "best_r": best R seen,
              "kind": "SL" | "BE" | "TRAIL" describing where the current stop sits}.
@@ -293,6 +368,25 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
                     "kind": _exit_kind(stop, entry, original_stop),
                     "moved": stop != original_stop, "filled": entry_event}
 
+        # Optional fixed target. Off by default; every published figure in this project
+        # was produced without it. When set, the trade closes at that many R instead of
+        # being trailed, which is a different exit rule, not a tweak of the trail.
+        #
+        # Checked AFTER the stop and on the bar CLOSE, for the same reason the entries
+        # are: a wick that pokes the target for a second is not a fill the account
+        # would have got. Measured with a wick-based hit the rule looked better than it
+        # is - 4 trades in 26 disagreed with the engine.
+        if FIXED_TP_R > 0:
+            tp_price = entry + direction * FIXED_TP_R * risk
+            reached_tp = (c.c >= tp_price) if is_buy else (c.c <= tp_price)
+            if reached_tp:
+                return {"event": {"status": "TP1_HIT", "price": tp_price, "ts": c.t + 300,
+                                  "note": f"Ціль +{FIXED_TP_R:.2f}R досягнута на закритті "
+                                          f"{c.c:.5f} — позицію закрито.",
+                                  "exit_kind": "TP", "r_at_exit": round(FIXED_TP_R, 2)},
+                        "stop": stop, "best_r": best_r, "kind": "TP", "moved": True,
+                        "filled": entry_event}
+
         # Stop is judged before anything else on the bar, so a spike that runs to
         # +2R and collapses back is still an ordinary loss at the stop it opened with.
         hit_stop = (c.l <= stop) if is_buy else (c.h >= stop)
@@ -343,7 +437,53 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
                 else ((c.h >= be_level) if is_buy else (c.l <= be_level))
             if reached:
                 stop = max(stop, entry) if is_buy else min(stop, entry)
-        if trail_start_r is not None and trail_atr and best_r >= float(trail_start_r):
+        _structure_applied = False
+        if STRUCTURE_TRAIL and best_r >= STRUCTURE_FROM_R:
+            # Structure REPLACES the ATR trail rather than stacking on top of it.
+            # Running both was measured and pointless: ATR runs after structure, so it
+            # overwrote every level structure had just set and only 1 trade in 50
+            # changed. A structural trail that is silently undone is not a structural
+            # trail - it is the old rule with extra steps.
+            i_here = index.get(id(c), 0)
+            # HIGHER TIMEFRAME FIRST. An M5 swing sits a few pips from price, so using
+            # it as the primary level turned a structural trail into a noise-tight one:
+            # measured +10.35R against +31.03R for the ATR trail, because 22 trades
+            # were stopped out on the first small pullback. The point of structure is
+            # the opposite - hide the stop behind the level where the HIGHER timeframe
+            # actually turned, so an ordinary M5 pullback does not end the trade.
+            # So H1 wins, then M15, then M5 only as the last resort.
+            swing = None
+            if h1:
+                j1 = bisect_right([b.t for b in h1], c.t)
+                swing = _structural_stop(h1, j1, is_buy, STRUCTURE_STRENGTH, price=c.c)
+            if swing is None and m15:
+                j15 = bisect_right([b.t for b in m15], c.t)
+                swing = _structural_stop(m15, j15, is_buy, STRUCTURE_STRENGTH, price=c.c)
+            if swing is None:
+                swing = _structural_stop(m5, i_here, is_buy, STRUCTURE_STRENGTH, price=c.c)
+            if swing is not None:
+                # Keep the stop at least STRUCTURE_MIN_PIPS away from the close. A
+                # swing sitting right under price would otherwise be noise-tight.
+                pad = STRUCTURE_MIN_PIPS * PIP
+                wanted = (swing - pad) if is_buy else (swing + pad)
+                # And never closer to the peak than STRUCTURE_MIN_R. Without this the
+                # trail collapses onto every small M5 turn and the move never develops.
+                floor_r = best_r - STRUCTURE_MIN_R
+                floor_price = entry + direction * floor_r * risk
+                if is_buy:
+                    wanted = min(wanted, floor_price)
+                else:
+                    wanted = max(wanted, floor_price)
+                if is_buy:
+                    if wanted > stop and wanted < c.c:
+                        stop = wanted
+                        _structure_applied = True
+                else:
+                    if wanted < stop and wanted > c.c:
+                        stop = wanted
+                        _structure_applied = True
+        if (not STRUCTURE_TRAIL) and FIXED_TP_R <= 0 and trail_start_r is not None \
+                and trail_atr and best_r >= float(trail_start_r):
             i = index.get(id(c), 0)
             dist = max(float(trail_atr) * atr[i], min_trail_pips * 0.0001)
             candidate_r = best_r - dist / risk
@@ -399,11 +539,13 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None)
             "filled": entry_event}
 
 
-def advance(signal: dict, m5: list[Candle], now: datetime | None = None) -> dict | None:
+def advance(signal: dict, m5: list[Candle], now: datetime | None = None,
+            m15: list[Candle] | None = None,
+            h1: list[Candle] | None = None) -> dict | None:
     """Return a resolution dict when the signal closes, else None."""
     if signal["status"] not in FOLLOWED:
         return None
-    return evaluate_signal(signal, m5, now)["event"]
+    return evaluate_signal(signal, m5, now, m15=m15, h1=h1)["event"]
 
 
 def realized_r(signal: dict, exit_price: float) -> float:

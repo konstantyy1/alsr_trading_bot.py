@@ -24,6 +24,18 @@ TRAIL_NOTIFY_PIPS = 1.5
 # cancellation, right after the owner was told the first one never filled.
 DUPLICATE_COOLDOWN_MIN = 120
 DUPLICATE_COOLDOWN_PIPS = 8.0
+
+# How often the free weekly calendar may be READ, and how long to wait after it
+# refuses. The host rate-limits by IP (HTTP 429) and blocks whole ranges, so the
+# second number matters more than the first: backing off after a failure is what
+# stops a failed fetch from becoming a failed fetch on every scan.
+CALENDAR_REFRESH_MIN = 30
+CALENDAR_FAIL_BACKOFF_MIN = 90
+
+# How old the newest stored release may get before the calendar counts as stale.
+# The feed publishes one week ahead, so a gap this size means the week has ended
+# and nothing replaced it - the point where entry blocking becomes inevitable.
+CALENDAR_STALE_DAYS = 10
 from datafeed import Snapshot, build_snapshot
 from lifecycle import OPEN_STATUSES, apply, evaluate_signal
 from markettime import day_bounds, news_risk, session_info, utcnow
@@ -63,6 +75,46 @@ def _send_once(store: Store, key: str, kind: str, text: str, signal_id: str | No
         return "error", err
     store.set_setting("last_message_at", (at or utcnow()).isoformat())
     return "sent", None
+
+
+def _ts(value) -> datetime | None:
+    """Parse a stored timestamp, or None when it is missing or unreadable."""
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
+
+
+def calendar_due(store: Store, now: datetime) -> bool:
+    """Should the free calendar be READ on this scan?
+
+    The cooldown has to count ATTEMPTS, not successes.
+
+    This used to store `calendar_fetched_at` only when the request succeeded. When
+    the feed answered 429 - which it does, by IP, after too many reads - the stamp
+    was never written, so the next scan saw "no fresh fetch" and called the host
+    again. Every scan therefore hammered the host that was already throttling us,
+    and the harder it throttled the more often we asked: a loop that could only end
+    with the calendar permanently blocked and every new entry refused. Live
+    evidence on 2026-11-30: 266 scans in a day and "Недоступні фіди: Economic
+    calendar" every few minutes at a 2-minute scan interval.
+
+    So an attempt is stamped whatever the outcome, and a failure backs off for
+    CALENDAR_FAIL_BACKOFF_MIN instead of CALENDAR_REFRESH_MIN. That is the
+    difference between asking twice an hour and thirty times an hour when
+    something is wrong.
+    """
+    failed_at = _ts(store.get_setting("calendar_failed_at", None))
+    if failed_at and (now - failed_at) < timedelta(minutes=CALENDAR_FAIL_BACKOFF_MIN):
+        return False
+    attempt = _ts(store.get_setting("calendar_attempt_at", None)) \
+        or _ts(store.get_setting("calendar_fetched_at", None))
+    if attempt and (now - attempt) < timedelta(minutes=CALENDAR_REFRESH_MIN):
+        return False
+    return True
 
 
 def calendar_usable(calendar_ok: bool | None, stored_events: list[dict], news_enabled: bool) -> bool:
@@ -146,7 +198,9 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             # 1) Advance existing signals with real closed candles.
             open_signals = store.list_signals(statuses=list(OPEN_STATUSES), limit=20)
             for sig in open_signals:
-                state_now = evaluate_signal(sig, snap.candles.get("M5", []), now)
+                state_now = evaluate_signal(sig, snap.candles.get("M5", []), now,
+                                            m15=snap.candles.get("M15"),
+                                            h1=snap.candles.get("H1"))
                 event = state_now["event"]
                 if event is None:
                     _advance_open(sig, state_now, store, now, result, send)
@@ -194,37 +248,37 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
 
                     # The free calendar host rate-limits hard (HTTP 429). Events are
                     # weekly, so re-reading them every cycle is both wasteful and
-                    # risky: refresh at most every 30 min, and only if the stored
-                    # calendar has expired or is missing.
+                    # risky: calendar_due() decides when one read is allowed.
                     cal: list[dict] = []
                     cal_status = None
                     have_cal = [
                         e for e in store.list_events(now - timedelta(days=1), now + timedelta(days=7))
                         if str(e.get("source", "")).startswith("Economic calendar")
                     ]
-                    last_fetch = store.get_setting("calendar_fetched_at", None)
-                    stale = True
-                    if last_fetch:
-                        try:
-                            fetched = datetime.fromisoformat(str(last_fetch).replace("Z", "+00:00"))
-                            if fetched.tzinfo is None:
-                                fetched = fetched.replace(tzinfo=timezone.utc)
-                            stale = (now - fetched) > timedelta(minutes=30)
-                        except (ValueError, TypeError):
-                            stale = True
-
-                    if have_cal and not stale:
+                    # Read at most every CALENDAR_REFRESH_MIN, and back off after a
+                    # refusal. The decision lives in calendar_due() so it can be
+                    # tested without a network: the defect it replaces was invisible
+                    # until the feed started refusing every scan.
+                    #
+                    # The skip applies even with NO stored calendar. Otherwise the
+                    # back-off only worked while a cached week still existed, and a
+                    # first-run 429 would be retried on every single scan - exactly
+                    # the loop this is meant to stop.
+                    if not calendar_due(store, now):
                         cal = have_cal
-                        calendar_ok = True
+                        calendar_ok = bool(have_cal) if have_cal else None
                     else:
                         cal, cal_status = fetch_calendar()
+                        store.set_setting("calendar_attempt_at", now.isoformat())
                         if cal_status.ok:
                             store.set_setting("calendar_fetched_at", now.isoformat())
+                            store.set_setting("calendar_failed_at", None)
                             # A successful empty answer is a valid "no releases this
                             # week"; only a failed request means we cannot judge risk.
                             calendar_ok = True
                         else:
                             # Keep using what we already stored rather than dropping it.
+                            store.set_setting("calendar_failed_at", now.isoformat())
                             cal = have_cal
                             calendar_ok = bool(have_cal)
 
@@ -234,6 +288,19 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                     failed = [s for s in [cal_status, *press_statuses] if s is not None and not s.ok]
                     if failed:
                         store.log("warn", "news", f"Недоступні фіди: {', '.join(s.source for s in failed)}")
+
+                    # A stale calendar is the dangerous case, and it used to pass in
+                    # silence: the feed could be unreachable for days while the stored
+                    # week quietly aged out, and the only trace was a warn line nobody
+                    # reads. Say it once, in words that name the consequence, so the
+                    # owner knows his entries are about to be refused and why.
+                    if have_cal:
+                        newest = max((e["time_utc"] for e in have_cal
+                                      if e.get("time_utc")), default=None)
+                        if newest and (now - newest) > timedelta(days=CALENDAR_STALE_DAYS):
+                            store.log("warn", "news",
+                                      f"Календар застарів: остання подія {newest:%d.%m}. "
+                                      f"Нові входи блокуються, поки фід не відновиться.")
                 except Exception as exc:  # noqa: BLE001
                     store.log("warn", "news", f"Помилка новин: {exc}")
 
@@ -430,7 +497,15 @@ def _scheduled_briefings(store: Store, snap: Snapshot, frames: dict, session, ri
 
     All three already had formatters but nothing ever called them, so the terminal
     could be silent for a whole day. They are keyed by date, so each is sent once.
+
+    OFF BY DEFAULT (ENABLE_BRIEFINGS). The owner asked for a channel where every
+    message is a setup or news about one, so this whole family of scheduled reports
+    is silenced unless that variable is set to true. The code is untouched and the
+    formatters still exist - one variable brings all of it back.
     """
+    if not ENV.enable_briefings:
+        return
+
     from markettime import WAW
 
     local = now.astimezone(WAW)

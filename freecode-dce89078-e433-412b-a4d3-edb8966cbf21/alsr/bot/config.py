@@ -122,6 +122,18 @@ class Env:
     poll_interval_min: int = _i("SCAN_INTERVAL_MIN", 5)
     enable_signals: bool = os.environ.get("ENABLE_SIGNALS", "true").lower() == "true"
     enable_news: bool = os.environ.get("ENABLE_NEWS", "true").lower() == "true"
+
+    # Anything the bot sends that is NOT about a trade is off by default.
+    #
+    # The owner's rule, in his own words: if a message arrives on Telegram it must
+    # be either a setup or news about one - nothing else. The channel had grown a
+    # morning brief, an hourly check-in, three session-open notes and a daily
+    # summary, all sending on their own schedule, so a real instruction about a live
+    # trade could arrive between two market-colour paragraphs and be missed.
+    #
+    # The formatters are kept and the switch is one variable, so the reports can
+    # come back without a code change if the owner ever wants them.
+    enable_briefings: bool = os.environ.get("ENABLE_BRIEFINGS", "false").lower() == "true"
     risk: Risk = field(default_factory=Risk)
     data: DataCfg = field(default_factory=DataCfg)
 

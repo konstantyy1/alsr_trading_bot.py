@@ -1332,6 +1332,175 @@ def test_backtest_thresholds_hold() -> tuple[bool, str]:
     return ok, f"поріг A={floor:g}, A+={plus:g}, максимум {risk.max_signals_per_day} на день"
 
 
+def test_calendar_due_backs_off_after_failure() -> tuple[bool, str]:
+    """A refused calendar must not be re-read on every scan.
+
+    The defect this pins: `calendar_fetched_at` was written only on success, so a
+    429 left no stamp and every following scan called the throttled host again.
+    On 2026-11-30 that produced 266 scans a day and a calendar warn every few
+    minutes, with the news gate one stale week away from blocking every entry.
+    """
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+
+    from scan import CALENDAR_FAIL_BACKOFF_MIN, CALENDAR_REFRESH_MIN, calendar_due
+    from store import Store
+
+    store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "due.db"))
+    now = datetime(2026, 11, 30, 20, 0, tzinfo=timezone.utc)
+
+    fresh = calendar_due(store, now)  # nothing stored yet: must read
+
+    store.set_setting("calendar_attempt_at", now.isoformat())
+    store.set_setting("calendar_failed_at", now.isoformat())
+    # One scan later, still inside the back-off: must NOT read.
+    soon = calendar_due(store, now + timedelta(minutes=2))
+    # Just past the refresh window but inside the failure back-off: still no.
+    mid = calendar_due(store, now + timedelta(minutes=CALENDAR_REFRESH_MIN + 1))
+    # After the back-off expires it may try again.
+    later = calendar_due(store, now + timedelta(minutes=CALENDAR_FAIL_BACKOFF_MIN + 1))
+
+    ok = fresh and not soon and not mid and later
+    return ok, (f"перший={fresh}, через 2 хв={soon}, через refresh={mid}, "
+                f"після back-off={later}")
+
+
+def test_status_shows_the_trading_limits() -> tuple[bool, str]:
+    """`/status` has to print the caps, because they are the only place the owner
+    can see them: the dashboard does not show them and /api/status needs a token."""
+    import tempfile
+
+    from commands import handle_command
+    from store import Store
+
+    store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "status.db"))
+    text = handle_command(store, "/status")
+    needed = ["Одночасно", "Угод на день", "Ризик", "Поріг score"]
+    missing = [w for w in needed if w not in text]
+    return (not missing), ("ліміти у /status: " + ", ".join(needed) if not missing
+                           else "не показано: " + ", ".join(missing))
+
+
+def test_dashboard_obeys_the_calendar_cooldown() -> tuple[bool, str]:
+    """The dashboard is a second door onto the same rate-limited host.
+
+    On 2.8.1 it had its own in-process cooldown and knew nothing about the
+    scanner's stamps, so a browser left open could keep hitting the feed while the
+    scanner was backing off. Both now read the same two settings, which is what
+    makes the cooldown real rather than per-process.
+    """
+    import tempfile
+    from datetime import datetime, timezone
+
+    import api
+    from store import Store
+
+    store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "dash.db"))
+    now = datetime.now(timezone.utc)
+    store.set_setting("calendar_fetched_at", now.isoformat())
+    store.set_setting("calendar_attempt_at", now.isoformat())
+
+    called = {"n": 0}
+    import newsfeed
+
+    original = newsfeed.fetch_calendar
+
+    def spy(*a, **k):
+        called["n"] += 1
+        return original(*a, **k)
+
+    newsfeed.fetch_calendar = spy
+    api._CAL_FETCH["at"] = 0.0  # clear the in-process cooldown on purpose
+    try:
+        note = api._calendar_self_heal(store, now)
+    finally:
+        newsfeed.fetch_calendar = original
+
+    ok = called["n"] == 0 and bool(note)
+    return ok, ("дашборд не пішов у фід, коли скан уже читав: " + str(note)
+                if ok else f"дашборд зробив {called['n']} зайвих запитів")
+
+
+def test_trade_messages_survive_when_briefings_are_off() -> tuple[bool, str]:
+    """Silencing reports must not silence the trade.
+
+    The owner's rule is that every Telegram message is a setup or news about one.
+    The obvious way to break that is to switch off too much, so this pins the
+    messages that MUST still go out while briefings are off: the new setup, the
+    fill, break-even and the stop move.
+    """
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+    import dataclasses
+    import types
+
+    import scan
+    import config
+    from store import Store
+
+    original_env = scan.ENV
+    original_config_env = config.ENV
+    original_send = scan.notify.send
+    try:
+        sent: list[str] = []
+        # A fake token and a bound chat: without them telegram_ready() is False and
+        # nothing is sent, which would make this test pass for the wrong reason.
+        # telegram_ready() reads config.ENV, not scan.ENV, so both are patched.
+        fake = dataclasses.replace(ENV, enable_briefings=False,
+                                   telegram_token="FAKE-bot-token-for-test")
+        scan.ENV = fake
+        config.ENV = fake
+        scan.notify.send = lambda token, chat, text: (sent.append(text) or True, None)
+
+        store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "trade.db"))
+        store.set_setting("telegram_chat_id", "12345")
+        # A quiet day with briefings off must send nothing (already covered), but a
+        # trade in progress must still speak. Break-even is the case that matters most.
+        sig = {
+            "id": "TEST-BE", "symbol": "EUR/USD", "side": "BUY", "status": "ACTIVE",
+            "grade": "A", "score": 90, "setup": "structure", "trigger": 1.1000,
+            "entry_low": 1.0990, "entry_high": 1.1005, "stop": 1.0930,
+            "trail_stop": 1.0930, "break_even_at_r": 0.75, "max_hold_min": 210,
+            "session": "London", "spread_at_creation": 1.2, "quote_at_creation": 1.1000,
+            "provider": "Yahoo", "created_at": (datetime.now(timezone.utc)
+                                                - timedelta(minutes=30)).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        # The stop has moved to entry: this is the break-even instruction.
+        state_now = {"event": None, "stop": 1.1005, "best_r": 0.80, "kind": "BE",
+                     "moved": True, "filled": None}
+        scan._advance_open(sig, state_now, store, datetime.now(timezone.utc),
+                           scan.ScanResult(at=datetime.now(timezone.utc)), True)
+
+        be_ok = len(sent) == 1 and "беззбиток" in sent[0].lower()
+        be_n = len(sent)
+
+        # The harder case: a READY signal that fills and reaches break-even on the
+        # same bar. Two messages must go out, fill first - otherwise the owner reads
+        # "стоп у беззбиток" about a position he was never told existed.
+        sent.clear()
+        ready = {**sig, "id": "TEST-FILL", "status": "READY", "trail_stop": 1.0930}
+        filled_state = {"event": None, "stop": 1.1005, "best_r": 0.80, "kind": "BE",
+                        "moved": True,
+                        "filled": {"ts": int(datetime.now(timezone.utc).timestamp()),
+                                   "price": 1.1000}}
+        scan._advance_open(ready, filled_state, store, datetime.now(timezone.utc),
+                           scan.ScanResult(at=datetime.now(timezone.utc)), True)
+        fill_ok = (len(sent) == 2 and "вхід" in sent[0].lower()
+                   and "беззбиток" in sent[1].lower())
+
+        ok = be_ok and fill_ok
+        return ok, (f"вимкнені звіти: беззбиток {be_n} повід., "
+                    f"вхід+беззбиток двома повідомленнями (порядок правильний)"
+                    if ok else
+                    f"беззбиток={'ок' if be_ok else 'НІ'}, "
+                    f"вхід={'ок' if fill_ok else 'НІ'}: {[s[:40] for s in sent]}")
+    finally:
+        scan.ENV = original_env
+        config.ENV = original_config_env
+        scan.notify.send = original_send
+
+
 def test_daily_limit_is_three_and_blocks_the_fourth() -> tuple[bool, str]:
     """Three real trades are allowed, the fourth setup is refused with that number.
 
@@ -1551,12 +1720,14 @@ def test_scan_token_accepted() -> tuple[bool, str]:
 
 
 def test_scheduled_briefings_not_spammy() -> tuple[bool, str]:
-    """A quiet day must produce a handful of useful messages, not dozens.
+    """Scheduled reports must be silent by default, and quiet when enabled.
 
-    The morning brief, three session check-ins and the daily summary already had
-    formatters but nothing ever called them, so the channel could stay empty all
-    day. Equally, running every 5 minutes must not repeat the same notice: each is
-    claimed by a date key, and a check-in is skipped when something was just sent.
+    The owner's rule is that every message on Telegram is a setup or news about
+    one, so the morning brief, hourly check-in, session notes and daily summary are
+    off unless ENABLE_BRIEFINGS is set. This test pins both halves: nothing at all
+    with the default setting, and still only a handful per day when switched on -
+    running every 5 minutes must not repeat the same notice, because each is claimed
+    by a date key and a check-in is skipped when something was just sent.
     """
     import tempfile
     from datetime import datetime
@@ -1569,37 +1740,52 @@ def test_scheduled_briefings_not_spammy() -> tuple[bool, str]:
     original_brief = scan.notify.format_brief
     original_daily = scan.notify.format_daily
     original_today = scan._today_signals
+    original_flag = scan.ENV.enable_briefings
+    original_env = scan.ENV
+    # A frozen dataclass cannot be mutated; the test patches the module-level ENV
+    # with a copy that has the flag flipped, exactly as an environment variable would.
+    import dataclasses
     try:
-        sent: list[str] = []
-        scan.notify.send = lambda token, chat, text: (sent.append(text) or True, None)
-        scan.notify.format_brief = lambda *a, **k: str(a[-1])
-        scan.notify.format_daily = lambda *a, **k: "daily"
-        scan._today_signals = lambda *a, **k: []
+        def day_of(enabled: bool) -> list[str]:
+            scan.ENV = dataclasses.replace(ENV, enable_briefings=enabled)
+            sent: list[str] = []
+            scan.notify.send = lambda token, chat, text: (sent.append(text) or True, None)
+            scan.notify.format_brief = lambda *a, **k: str(a[-1])
+            scan.notify.format_daily = lambda *a, **k: "daily"
+            scan._today_signals = lambda *a, **k: []
 
-        store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "brief.db"))
-        snap = types.SimpleNamespace(quote=None, quality=types.SimpleNamespace(status="VERIFIED"),
-                                     generated_at=datetime(2026, 11, 23, 8, 0))
-        frames = {tf: types.SimpleNamespace(structure="bear") for tf in ("M5", "M15", "H1", "H4")}
-        session = types.SimpleNamespace(active="London", quality="PRIME")
-        news = types.SimpleNamespace(level="NONE")
+            store = Store("", sqlite_path=os.path.join(tempfile.mkdtemp(), "brief.db"))
+            snap = types.SimpleNamespace(quote=None, quality=types.SimpleNamespace(status="VERIFIED"),
+                                         generated_at=datetime(2026, 11, 23, 8, 0))
+            frames = {tf: types.SimpleNamespace(structure="bear") for tf in ("M5", "M15", "H1", "H4")}
+            session = types.SimpleNamespace(active="London", quality="PRIME")
+            news = types.SimpleNamespace(level="NONE")
 
-        # A full quiet day, scanned every 15 minutes.
-        for hour in range(6, 24):
-            for minute in (5, 20, 35, 50):
-                scan._scheduled_briefings(
-                    store, snap, frames, session, news, [],
-                    datetime(2026, 11, 23, hour, minute, tzinfo=WAW),
-                    scan.ScanResult(at=datetime(2026, 11, 23, hour, minute, tzinfo=WAW)),
-                )
-        count = len(sent)
-        kinds = " / ".join(sent)
-        ok = 3 <= count <= 6
-        return ok, f"{count} повідомлень за тихий день: {kinds}"
+            for hour in range(6, 24):
+                for minute in (5, 20, 35, 50):
+                    scan._scheduled_briefings(
+                        store, snap, frames, session, news, [],
+                        datetime(2026, 11, 23, hour, minute, tzinfo=WAW),
+                        scan.ScanResult(at=datetime(2026, 11, 23, hour, minute, tzinfo=WAW)),
+                    )
+            return sent
+
+        # Default: the channel is reserved for trades, so a whole quiet day sends nothing.
+        silent = day_of(False)
+
+        # Opted back in: the old behaviour, a handful of reports and no repeats.
+        loud = day_of(True)
+
+        ok = (len(silent) == 0) and (3 <= len(loud) <= 6)
+        return ok, (f"вимкнено: {len(silent)} повідомлень, увімкнено: {len(loud)}"
+                    if ok else
+                    f"вимкнено {len(silent)} (мало бути 0), увімкнено {len(loud)} (3-6)")
     finally:
         scan.notify.send = original_send
         scan.notify.format_brief = original_brief
         scan.notify.format_daily = original_daily
         scan._today_signals = original_today
+        scan.ENV = original_env
 
 
 def test_command_offset_advances() -> tuple[bool, str]:
@@ -1779,6 +1965,7 @@ TESTS = [
     ("Calendar XML fallback", test_calendar_xml_fallback),
     ("Scan token triggers a scan only", test_scan_token_accepted),
     ("Scheduled briefings stay quiet", test_scheduled_briefings_not_spammy),
+    ("Trade messages survive when briefings are off", test_trade_messages_survive_when_briefings_are_off),
     ("Telegram commands advance offset", test_command_offset_advances),
     ("Instant command replies (webhook)", test_webhook_gives_instant_replies),
     ("Stale webhook is repaired", test_stale_webhook_is_repaired),
@@ -1831,6 +2018,9 @@ TESTS = [
     ("Break-even is announced", test_break_even_is_announced),
     ("Cancelled setup is not reissued", test_cancelled_setup_is_not_reissued),
     ("Cancelled signal keeps the daily slot", test_cancelled_signal_does_not_use_daily_limit),
+    ("Calendar backs off after a 429", test_calendar_due_backs_off_after_failure),
+    ("Dashboard obeys the calendar cooldown", test_dashboard_obeys_the_calendar_cooldown),
+    ("Status shows the trading limits", test_status_shows_the_trading_limits),
     ("Daily limit is three, not four", test_daily_limit_is_three_and_blocks_the_fourth),
     ("Ticker rendered as pair", test_pair_label),
 ]
