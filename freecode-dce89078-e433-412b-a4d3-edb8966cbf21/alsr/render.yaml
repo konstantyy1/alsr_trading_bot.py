@@ -26,17 +26,29 @@ services:
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         sync: false
+      # Must match the cron-job.org schedule. The scanner has no timer of its own:
+      # an external call to POST /api/scan is the only thing that runs it, so this
+      # value is the label in the reports and the "data is stale" threshold (3x),
+      # NOT the actual frequency.
       - key: SCAN_INTERVAL_MIN
-        value: "5"
+        value: "2"
       - key: RISK_PERCENT
         value: "0.35"
       - key: ACCOUNT_EQUITY
         value: "10000"
+      # The owner's rules: 3 trades a day, ONE at a time. The one-at-a-time rule is
+      # not a preference - every measured figure in this project (50 trades, +31.03R,
+      # WR 59%, PF 2.94) was produced with max_open=1. Letting two or three run
+      # together changes the risk profile, not just the trade count.
       - key: MAX_SIGNALS_PER_DAY
-        value: "4"
-      - key: MAX_OPEN_SETUPS
         value: "3"
+      - key: MAX_OPEN_SETUPS
+        value: "1"
       - key: ENABLE_SIGNALS
         value: "true"
       - key: ENABLE_NEWS
         value: "true"
+      # The channel is reserved for trades: every Telegram message must be a setup or
+      # news about an open one. Briefs and the daily summary are reports, not risk.
+      - key: ENABLE_BRIEFINGS
+        value: "false"
