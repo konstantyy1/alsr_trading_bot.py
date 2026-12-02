@@ -79,6 +79,15 @@ def handle_command(store: Store, text: str) -> str:
             f"Скан: кожні ~{ENV.poll_interval_min} хв",
             f"Звіти в Telegram: {'увімкнено' if ENV.enable_briefings else 'вимкнено (тільки угоди)'}",
         ]
+        # A message that could not be delivered is a real problem the owner has to see.
+        # Without this line a trade could fill, run and close with the owner receiving
+        # nothing while /status looked perfectly healthy.
+        try:
+            waiting = store.outbox_count()
+        except Exception:  # noqa: BLE001
+            waiting = 0
+        if waiting:
+            lines.append(f"⚠️ Не доставлено повідомлень: {waiting} — повторю на кожному скані")
         if state.get("last_error"):
             lines.append(f"\nОстання помилка: {notify._esc(state['last_error'])}")
         if logs:

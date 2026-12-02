@@ -323,6 +323,45 @@ def _setup_name(code) -> str:
         return raw
 
 
+def _exit_rule_line(sig: dict) -> list[str]:
+    """State the exit rule the ENGINE will actually follow, not the one we hope for.
+
+    The card used to print "Беззбиток на +0.75R, далі трейлінг" from a hardcoded
+    default, whatever the signal actually carried. A signal stored without the exit
+    fields (or with them zeroed) has no break-even level and no trailing at all - the
+    lifecycle reads 0 and None and simply never moves the stop - so the card promised
+    a risk-free trade that would never happen and a trailing stop that did not exist.
+
+    That is worse than missing information: the owner was told the bot would protect
+    the position, so he stopped watching it. The live trade 20261202-24C8 ran to
+    +2.21R, expired by time with the stop still at its original -1R distance, and gave
+    back most of the move. Say what will happen, and say plainly when nothing will.
+    """
+    try:
+        be = float(sig.get("break_even_at_r") or 0.0)
+    except (TypeError, ValueError):
+        be = 0.0
+    trail = sig.get("trail_start_r")
+    try:
+        trail_on = trail is not None and float(trail) > 0
+    except (TypeError, ValueError):
+        trail_on = False
+
+    if be <= 0 and not trail_on:
+        # No protection at all. This must be loud, because the owner has to do the
+        # whole job by hand: hold the stop where it is and decide the exit himself.
+        return ["<i>⚠️ У цьому сигналі немає правила беззбитку чи трейлінгу — "
+                "стоп ведеш ти. TP — орієнтири.</i>"]
+    parts = []
+    if be > 0:
+        parts.append(f"Беззбиток на +{_g(be)}R")
+    if trail_on:
+        parts.append(f"далі трейлінг з +{_g(trail)}R" if be > 0 else f"трейлінг з +{_g(trail)}R")
+    else:
+        parts.append("без трейлінгу")
+    return [f"<i>{', '.join(parts)}. TP — орієнтири.</i>"]
+
+
 def _news_short(raw: str) -> str:
     """One honest line about news, or nothing at all.
 
@@ -379,8 +418,7 @@ def format_signal(sig: dict) -> str:
         # The one non-obvious thing about the plan, in a line: this is a limit order,
         # and where the stop goes once the trade has earned it.
         *_entry_wait_lines(sig),
-        f"<i>Беззбиток на +{_g(sig.get('break_even_at_r'), '0.75')}R, далі трейлінг. "
-        f"TP — орієнтири.</i>",
+        *_exit_rule_line(sig),
     ]
 
     news = _news_short(sig.get("news_risk", ""))

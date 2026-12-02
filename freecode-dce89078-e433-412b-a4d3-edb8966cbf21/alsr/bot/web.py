@@ -252,6 +252,13 @@ def route_health(environ, start_response):
     store = _STORE
     state = store.state()
     ok = bool(state.get("last_ok_at"))
+    # The outbox count belongs here, not only in /status: a trade whose messages never
+    # arrived looks exactly like a healthy bot, and /health is the one page the owner
+    # can open without a token. "pending_messages" makes that state visible.
+    try:
+        pending_messages = _STORE.outbox_count()
+    except Exception:  # noqa: BLE001 - health must answer even with a broken store
+        pending_messages = None
     return _json(environ, start_response, 200, {
         "ok": True,
         "service": "alsr-terminal",
@@ -259,6 +266,7 @@ def route_health(environ, start_response):
         "time": datetime.now(timezone.utc).isoformat(),
         "last_ok_at": state.get("last_ok_at"),
         "has_run": ok,
+        "pending_messages": pending_messages,
     })
 
 

@@ -1206,6 +1206,135 @@ def test_signal_stays_short() -> tuple[bool, str]:
     return ok, f"{len(text)} символів, {lines} рядків (ліміт 700 / 14)"
 
 
+def test_expiry_books_the_stop_not_the_close() -> tuple[bool, str]:
+    """A bar that runs through the stop must be booked at the stop, not at its close.
+
+    The time limit used to be checked BEFORE the stop and it booked the bar close.
+    Reproduced on 2026-12-02 with entry 1.08684, stop 1.08748 and a bar whose high was
+    1.08890: the trade was recorded as EXPIRED at 1.08684, i.e. 0.00R, while the stop
+    had been hit and the account lost 1R. The opposite error was possible too - a bar
+    passing both the time limit and the stop booked whatever the close happened to be.
+    """
+    from datafeed import Candle
+    from datetime import datetime, timezone
+    t0 = int(datetime(2026, 12, 2, 10, 38, tzinfo=UTC).timestamp())
+    bars = [_c(t0 + i * 300, 1.08684, 1.08686, 1.08682, 1.08684) for i in range(60)]
+    bars[42] = _c(t0 + 42 * 300, 1.08684, 1.08890, 1.08680, 1.08890)  # through the stop
+    sig = _signal(side="SELL", status="ACTIVE", entry_low=1.08684, entry_high=1.08731,
+                  stop=1.08748, max_hold_min=210, tp1=1.08556, tp2=1.08494,
+                  filled_at=datetime(2026, 12, 2, 10, 43, tzinfo=UTC).isoformat(),
+                  created_at=datetime(2026, 12, 2, 10, 38, tzinfo=UTC).isoformat())
+    state = evaluate_signal(sig, bars, datetime(2026, 12, 2, 16, 0, tzinfo=UTC))
+    event = state["event"]
+    kind = (event or {}).get("exit_kind")
+    r = round((1.08684 - event["price"]) / 0.00064, 2) if event else None
+    # A stop-out is capped at exactly -1R, and it must be reported as the stop.
+    ok = bool(event) and event["status"] == "SL_HIT" and r == -1.0 and kind == "SL"
+    return ok, f"{event and event['status']} kind={kind} R={r}"
+
+
+def test_expiry_in_profit_keeps_the_close() -> tuple[bool, str]:
+    """When the bar never reached the stop, expiry still uses the close."""
+    from datetime import datetime
+    t0 = int(datetime(2026, 12, 2, 10, 38, tzinfo=UTC).timestamp())
+    bars = [_c(t0 + i * 300, 1.08684, 1.08686, 1.08682, 1.08684) for i in range(60)]
+    bars[42] = _c(t0 + 42 * 300, 1.08684, 1.08600, 1.08580, 1.08580)  # in profit
+    sig = _signal(side="SELL", status="ACTIVE", entry_low=1.08684, entry_high=1.08731,
+                  stop=1.08748, max_hold_min=210, tp1=1.08556, tp2=1.08494,
+                  filled_at=datetime(2026, 12, 2, 10, 43, tzinfo=UTC).isoformat(),
+                  created_at=datetime(2026, 12, 2, 10, 38, tzinfo=UTC).isoformat())
+    state = evaluate_signal(sig, bars, datetime(2026, 12, 2, 16, 0, tzinfo=UTC))
+    event = state["event"]
+    ok = bool(event) and event["status"] == "EXPIRED" and event["price"] == 1.08580
+    return ok, f"{event and event['status']} price={event and round(event['price'], 5)}"
+
+
+def test_card_never_promises_an_absent_exit_rule() -> tuple[bool, str]:
+    """The card must not describe a break-even or a trail the engine will not run.
+
+    It printed "Беззбиток на +0.75R, далі трейлінг" from a hardcoded default even for a
+    signal carrying no break_even_at_r and no trail_start_r. The lifecycle reads 0/None
+    and never moves the stop, so the owner was told the position was protected when
+    nothing protected it - and stopped watching the trade.
+    """
+    from notify import format_signal
+
+    absent = format_signal(_signal(break_even_at_r=None, trail_start_r=None))
+    zeroed = format_signal(_signal(break_even_at_r=0.0, trail_start_r=0))
+    normal = format_signal(_signal())
+    ok = ("немає правила" in absent and "0.75R" not in absent
+          and "немає правила" in zeroed and "0.75R" not in zeroed
+          and "Беззбиток на +0.75R" in normal and "трейлінг" in normal)
+    return ok, f"без полів={('немає правила' in absent)}, нулі={('немає правила' in zeroed)}, норма={('0.75R' in normal)}"
+
+
+def test_lost_message_is_queued_and_retried() -> tuple[bool, str]:
+    """A failed send must be queued and retried, never silently dropped.
+
+    Two defects combined to make a live trade go silent on 2026-12-02: the claim
+    treated EVERY storage exception as "already sent", and a failed send was never
+    retried because the status had already been saved.
+    """
+    import notify as _notify
+    from scan import _flush_outbox, _send_once
+    import tempfile
+    import store as _store
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    state = {"fail": True}
+    saved = _notify.send
+    _notify.send = lambda tok, chat, text: (False, "chat not found") if state["fail"] else (True, None)
+    try:
+        import scan as _scan
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_errors: list = []
+            telegram_skipped = 0
+
+        outcome, _ = _send_once(store, "fill:T1", "signal_update", "text", "T1")
+        queued = store.outbox_count()
+        state["fail"] = False
+        r = R()
+        _flush_outbox(store, r)
+        drained = store.outbox_count()
+        r2 = R()
+        _flush_outbox(store, r2)  # must not send it twice
+        ok = outcome == "error" and queued == 1 and drained == 0 and r.telegram_sent == 1 and r2.telegram_sent == 0
+        return ok, f"error={outcome}, у черзі={queued}, після={drained}, повтор={r.telegram_sent}, дубль={r2.telegram_sent}"
+    finally:
+        _notify.send = saved
+
+
+def test_claim_distinguishes_duplicate_from_failure() -> tuple[bool, str]:
+    """Only a real duplicate may be read as "already sent".
+
+    Every exception used to return False, so a dropped connection or a missing table
+    silently swallowed the message. A duplicate must still return False; a broken
+    store must raise so the caller can report it.
+    """
+    import sqlite3
+    import tempfile
+    import store as _store
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    first = store.claim_message("k", "signal_new", "T1")
+    dup = store.claim_message("k", "signal_new", "T1")
+    raised = False
+    try:
+        with store._conn() as conn:
+            conn.cursor().execute("DROP TABLE messages")
+        store.claim_message("k2", "signal_new", "T1")
+    except Exception:  # noqa: BLE001
+        raised = True
+    ok = first is True and dup is False and raised
+    return ok, f"перша={first}, дубль={dup}, збій піднято={raised}"
+
+
 def test_no_probability_claims() -> tuple[bool, str]:
     text = format_signal(_signal()).lower()
     forbidden = ["ймовірність", "probability", "впевненість 9", "100% win", "гарант"]
@@ -2048,6 +2177,11 @@ TESTS = [
     ("Previous day = Friday on Monday", test_prev_day_skips_empty_sunday),
     ("Signal template completeness", test_signal_template),
     ("Signal stays short", test_signal_stays_short),
+    ("Card names the real exit rule", test_card_never_promises_an_absent_exit_rule),
+    ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
+    ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
+    ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),
+    ("Claim: duplicate vs failure", test_claim_distinguishes_duplicate_from_failure),
     ("No probability claims", test_no_probability_claims),
     ("Position sizing", test_position_sizing),
     ("Store dedupe and state", test_store_dedupe),

@@ -75,6 +75,20 @@ CREATE TABLE IF NOT EXISTS settings (
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL
 );
+
+-- Telegram delivery queue. A message that failed to send must be retried, not lost:
+-- the signal status is saved before the message goes out, so a failed send used to
+-- disappear for good and the owner saw a trade with no messages at all.
+CREATE TABLE IF NOT EXISTS outbox (
+  key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  signal_id TEXT,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_try_at TIMESTAMPTZ
+);
 """
 
 SCHEMA_SQLITE = """
@@ -87,6 +101,8 @@ CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, at T
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, level TEXT, scope TEXT, message TEXT);
 CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, sent_at TEXT, kind TEXT, signal_id TEXT);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, kind TEXT, signal_id TEXT, text TEXT,
+  created_at TEXT, attempts INTEGER DEFAULT 0, last_error TEXT, last_try_at TEXT);
 """
 
 _LOOP = threading.Lock()
@@ -357,7 +373,20 @@ class Store:
 
     # ---------- message dedupe ----------
     def claim_message(self, key: str, kind: str, signal_id: str | None = None) -> bool:
-        """Atomically claim a message key. False means it was already sent."""
+        """Atomically claim a message key. False means it was already sent.
+
+        Every exception used to be read as "already claimed". That is right for a
+        duplicate key and catastrophic for anything else: if the INSERT failed because
+        the connection dropped, the table was missing or the transaction timed out,
+        the caller was told "already sent" and the message was never sent at all -
+        silently, with no log line. The live consequence is exactly what the owner
+        saw on 2026-12-02: signal 20261202-24C8 filled, ran to +2.2R and closed, the
+        status was saved each scan, and Telegram received no fill, no break-even and
+        no close. A trade with no messages looks like a bot that stopped working.
+
+        So only a real duplicate counts as "already sent". Anything else is raised,
+        so _send_once reports an error the owner can see instead of swallowing it.
+        """
         self.init()
         with self._conn() as conn:
             cur = conn.cursor()
@@ -369,8 +398,93 @@ class Store:
                     cur.execute("INSERT INTO messages (key,sent_at,kind,signal_id) VALUES (?,?,?,?)",
                                 (key, self._now().isoformat(), kind, signal_id))
                 return True
-            except Exception:  # unique violation => already claimed
-                return False
+            except Exception as exc:  # noqa: BLE001
+                if self._is_duplicate_key(exc):
+                    return False
+                raise
+
+    @staticmethod
+    def _is_duplicate_key(exc: Exception) -> bool:
+        """True only for a unique-violation, never for a broken connection.
+
+        PostgreSQL reports SQLSTATE 23505; SQLite raises IntegrityError with
+        "UNIQUE constraint failed". Both are matched narrowly on purpose: the previous
+        catch-all turned every storage failure into a dropped message.
+        """
+        if isinstance(exc, sqlite3.IntegrityError):
+            return "unique" in str(exc).lower()
+        code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if code == "23505":
+            return True
+        text = str(exc).lower()
+        return "duplicate key" in text or "unique constraint" in text
+
+    # ---------- outbox: messages that failed to send ----------
+    def outbox_add(self, key: str, kind: str, text: str, signal_id: str | None = None,
+                   error: str | None = None) -> None:
+        """Queue a message that could not be delivered, so it is retried and not lost.
+
+        The signal status is written to the database before the message is sent. If
+        the send then failed, nothing retried it: the next scan saw the new status,
+        produced no new event, and the owner never learned about the fill, the
+        break-even or the close. The queue makes the retry explicit.
+        """
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            if self.backend == "postgres":
+                cur.execute(
+                    """INSERT INTO outbox (key,kind,signal_id,text,created_at,attempts,last_error,last_try_at)
+                       VALUES (%s,%s,%s,%s,%s,0,%s,%s)
+                       ON CONFLICT (key) DO UPDATE SET text=EXCLUDED.text, last_error=EXCLUDED.last_error""",
+                    (key, kind, signal_id, text, self._now(), error, self._now()),
+                )
+            else:
+                cur.execute(
+                    """INSERT INTO outbox (key,kind,signal_id,text,created_at,attempts,last_error,last_try_at)
+                       VALUES (?,?,?,?,?,0,?,?)
+                       ON CONFLICT(key) DO UPDATE SET text=excluded.text, last_error=excluded.last_error""",
+                    (key, kind, signal_id, text, self._now().isoformat(), error, self._now().isoformat()),
+                )
+
+    def outbox_take(self, limit: int = 5, max_attempts: int = 20) -> list[dict]:
+        """Messages waiting to be retried, oldest first, with an attempt cap.
+
+        The cap exists so a permanently undeliverable message (a chat that blocked the
+        bot, a deleted chat id) cannot be retried forever and crowd out new ones.
+        """
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT * FROM outbox WHERE attempts < {int(max_attempts)} "
+                        f"ORDER BY created_at LIMIT {int(limit)}")
+            rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def outbox_done(self, key: str) -> None:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM outbox WHERE key = %s" if self.backend == "postgres"
+                        else "DELETE FROM outbox WHERE key = ?", (key,))
+
+    def outbox_fail(self, key: str, error: str) -> None:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE outbox SET attempts = attempts + 1, last_error = %s, last_try_at = %s WHERE key = %s"
+                        if self.backend == "postgres" else
+                        "UPDATE outbox SET attempts = attempts + 1, last_error = ?, last_try_at = ? WHERE key = ?",
+                        (error, self._now(), key) if self.backend == "postgres"
+                        else (error, self._now().isoformat(), key))
+
+    def outbox_count(self) -> int:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS n FROM outbox")
+            row = cur.fetchone()
+        return int(row["n"] if isinstance(row, dict) else row[0]) if row else 0
 
     def release_message(self, key: str) -> None:
         """Roll a claim back so a failed send can be retried."""

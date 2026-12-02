@@ -66,15 +66,61 @@ def snapshot_frames(snap: Snapshot) -> dict:
 
 def _send_once(store: Store, key: str, kind: str, text: str, signal_id: str | None = None,
                at: datetime | None = None) -> tuple[str, str | None]:
-    """Return ('sent'|'skipped'|'error', message)."""
-    if not store.claim_message(key, kind, signal_id):
+    """Return ('sent'|'skipped'|'error', message).
+
+    A storage failure while claiming the key must not end the scan. It used to be
+    indistinguishable from "already sent"; now that claim_message raises, it is caught
+    here, logged and reported as an error so the owner sees it in /status and the
+    dashboard instead of wondering why a trade produced no messages.
+    """
+    try:
+        claimed = store.claim_message(key, kind, signal_id)
+    except Exception as exc:  # noqa: BLE001
+        store.log("error", "telegram", f"Не вдалось зарезервувати повідомлення {kind}: {exc}")
+        return "error", f"сховище повідомлень: {exc}"
+    if not claimed:
         return "skipped", None
     ok, err = notify.send(ENV.telegram_token, chat_id(store), text)
     if not ok:
-        store.release_message(key)
+        try:
+            store.release_message(key)
+        except Exception:  # noqa: BLE001 - a broken store must not hide the send error
+            pass
+        # Queue it. The status is already saved, so a lost message is never retried by
+        # the lifecycle - the trade simply goes silent from here on.
+        try:
+            store.outbox_add(key, kind, text, signal_id, err)
+        except Exception:  # noqa: BLE001
+            pass
         return "error", err
     store.set_setting("last_message_at", (at or utcnow()).isoformat())
     return "sent", None
+
+
+def _flush_outbox(store: Store, result: "ScanResult", limit: int = 5) -> None:
+    """Retry messages that failed to send on an earlier scan.
+
+    Order matters: these are updates about trades that are already open, so they are
+    flushed BEFORE a new signal is issued, otherwise the owner can hear about a fresh
+    setup while the fill of the previous one is still unsent.
+    """
+    if not telegram_ready(store):
+        return
+    try:
+        pending = store.outbox_take(limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        store.log("warn", "telegram", f"Черга повідомлень недоступна: {exc}")
+        return
+    for item in pending:
+        ok, err = notify.send(ENV.telegram_token, chat_id(store), item["text"])
+        if ok:
+            store.outbox_done(item["key"])
+            result.telegram_sent += 1
+            continue
+        store.outbox_fail(item["key"], err or "невідома помилка")
+        result.telegram_errors.append(err or "невідома помилка Telegram")
+    if pending:
+        store.log("info", "telegram", f"Повторна відправка: {len(pending)} повідомлень")
 
 
 def _ts(value) -> datetime | None:
@@ -194,6 +240,11 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             state = store.state()
             runs_today = state.get("runs_today", 0) + 1 if state.get("runs_day") == day_key else 1
             store.set_state(last_run_at=now.isoformat(), runs_day=day_key, runs_today=runs_today)
+
+            # 0) Anything Telegram refused last time goes out first, so an open
+            # trade's update is never behind a brand-new signal.
+            if send:
+                _flush_outbox(store, result)
 
             # 1) Advance existing signals with real closed candles.
             open_signals = store.list_signals(statuses=list(OPEN_STATUSES), limit=20)

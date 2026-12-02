@@ -360,7 +360,33 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
         # -0.09R, and the owner's manual +1R exit was overwritten by that number.
         # An unfilled signal still has to expire when the feed goes stale, so that case
         # is handled after the loop, where the scan clock is the honest reference.
+        # A trade whose maximum holding time is over on this bar: close it, but at a
+        # price the market actually offered. The old code booked the bar CLOSE, and it
+        # checked this BEFORE the stop. Both were wrong in the same direction - they
+        # hid losses and invented profits:
+        #
+        #   * a bar that ran through the stop and closed beyond it booked the close,
+        #     so a real -1R loss was recorded as a gain (reproduced: entry 1.08684,
+        #     stop 1.08748, bar high 1.08890, booked EXPIRED at 1.08684 = 0.00R);
+        #   * a bar that expired in profit booked the close even if the stop was hit
+        #     inside the same candle, when the stop must win - the intrabar order is
+        #     unknowable, and every other exit in this file already takes the
+        #     conservative branch there.
+        #
+        # So the deadline is now judged on the close (the time kept its meaning), but
+        # the exit price is the stop when the bar reached it. Losses are booked where
+        # they were capped, not where the candle happened to end.
         if datetime.fromtimestamp(c.t + 300, tz=timezone.utc) - created_dt > timedelta(minutes=max_hold):
+            stop_reached = (c.l <= stop) if is_buy else (c.h >= stop)
+            if stop_reached:
+                kind = _exit_kind(stop, entry, original_stop)
+                note = (f"Максимальний час утримання {max_hold} хв вичерпано, "
+                        f"і ця ж свічка дійшла до стопу {stop:.5f} — зараховано стоп.")
+                return {"event": {"status": "SL_HIT", "price": stop, "ts": c.t + 300,
+                                  "note": note, "exit_kind": kind,
+                                  "r_at_exit": round(to_r(stop), 2)},
+                        "stop": stop, "best_r": best_r, "kind": kind,
+                        "moved": stop != original_stop, "filled": entry_event}
             return {"event": {"status": "EXPIRED", "price": c.c, "ts": c.t + 300,
                               "note": f"Максимальний час утримання {max_hold} хв вичерпано.",
                               "exit_kind": "TIME", "r_at_exit": round(to_r(c.c), 2)},
