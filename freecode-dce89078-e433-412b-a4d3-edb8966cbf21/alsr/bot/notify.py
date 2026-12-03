@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import html as html_module
+import re as _re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,36 +40,68 @@ def _g(v, default: str = "—") -> str:
 
 
 def send(token: str, chat_id: str, text: str, *, disable_preview: bool = True) -> tuple[bool, str | None]:
+    """Deliver one message, with a plain-text fallback that cannot be lost to markup.
+
+    Telegram rejects the whole message with 400 "can't parse entities" if a single
+    tag is unsupported - a <sub> line did exactly that on 2026-12-03, so every update
+    about an open trade failed while signals (which had no such tag) arrived normally.
+    Rejecting the message is right; losing it is not. On a parse error the same text is
+    resent without parse_mode, with the tags stripped, so the owner still learns that
+    his stop moved even if the formatting had to go.
+    """
     if not token or not chat_id:
         return False, "Telegram не налаштовано"
     if len(text) > MAX_LEN:
         text = text[: MAX_LEN - 20] + "\n…"
-    payload = _json.dumps({
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": disable_preview,
-    }).encode()
-    req = urllib.request.Request(
-        f"{API}/bot{token}/sendMessage",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as res:
-            data = _json.loads(res.read().decode())
-        if not data.get("ok"):
-            return False, str(data.get("description", "Telegram error"))
-        return True, None
-    except urllib.error.HTTPError as exc:
+
+    def post(body: str, html: bool) -> tuple[bool, str | None, int | None]:
+        payload = _json.dumps({
+            "chat_id": chat_id,
+            "text": body,
+            **({"parse_mode": "HTML"} if html else {}),
+            "disable_web_page_preview": disable_preview,
+        }).encode()
+        req = urllib.request.Request(
+            f"{API}/bot{token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         try:
-            body = _json.loads(exc.read().decode())
-            return False, str(body.get("description", f"HTTP {exc.code}"))
-        except Exception:  # noqa: BLE001
-            return False, f"HTTP {exc.code}"
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+            with urllib.request.urlopen(req, timeout=20) as res:
+                data = _json.loads(res.read().decode())
+            if not data.get("ok"):
+                return False, str(data.get("description", "Telegram error")), None
+            return True, None, None
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            try:
+                body_json = _json.loads(exc.read().decode())
+                return False, str(body_json.get("description", f"HTTP {code}")), code
+            except Exception:  # noqa: BLE001
+                return False, f"HTTP {code}", code
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc), None
+
+    ok, err, code = post(text, True)
+    if ok:
+        return True, None
+    # 400 from a markup problem: retry once as plain text rather than drop the message.
+    if code == 400 and "entit" in str(err or "").lower():
+        plain = _strip_tags(text)
+        ok2, err2, _ = post(plain, False)
+        if ok2:
+            return True, None
+        return False, f"{err} (і без розмітки: {err2})"
+    return False, err
+
+
+_TAG_RE = _re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?>")
+
+
+def _strip_tags(text: str) -> str:
+    """Remove HTML tags and unescape entities, for the plain-text fallback."""
+    return html_module.unescape(_TAG_RE.sub("", text))
 
 
 def api_get(token: str, method: str, timeout: int = 15, query: dict | None = None) -> tuple[bool, dict, str | None]:
@@ -739,7 +773,14 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
         # updated_at at all. The news warning renders older open trades too, and a
         # KeyError here escaped into run_scan and killed the whole cycle — the same
         # failure mode as the trail_stop bug.
-        f"<sub>{warsaw_clock(_dt(sig.get('updated_at')) or _dt(sig.get('created_at')))} · <code>{sig['id']}</code></sub>",
+        #
+        # NOT <sub>: Telegram's HTML parser does not support it. Every update about an
+        # open trade therefore failed with 400 "can't parse entities", while a signal
+        # (which never had this line) went through. That is exactly what the owner saw
+        # on 2026-12-03: the signal arrived, then the trade went silent. <i> is used
+        # instead, and the tag set is now limited to what Telegram documents.
+        f"<i>{warsaw_clock(_dt(sig.get('updated_at')) or _dt(sig.get('created_at')))} · "
+        f"<code>{sig['id']}</code></i>",
     ]
     return "\n".join([line for line in lines if line])
 

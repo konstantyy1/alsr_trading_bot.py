@@ -1335,6 +1335,85 @@ def test_claim_distinguishes_duplicate_from_failure() -> tuple[bool, str]:
     return ok, f"перша={first}, дубль={dup}, збій піднято={raised}"
 
 
+def test_trade_messages_use_only_supported_tags() -> tuple[bool, str]:
+    """Every trade message must use only tags Telegram's HTML parser accepts.
+
+    On 2026-12-03 the signal arrived and the trade went silent: format_update ended
+    with <sub>, which Telegram does not support, so every fill, break-even, trailing
+    and close message failed with 400 "can't parse entities". A signal never had that
+    line, which is why only the follow-up messages vanished. This test checks the whole
+    set of trade messages against the documented tag list, so one unsupported tag can
+    never silently mute a position again.
+    """
+    import re as _re
+    from notify import format_signal, format_update, fill_note, stop_note
+
+    allowed = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code",
+               "pre", "a", "tg-spoiler", "blockquote"}
+    tag_re = _re.compile(r"</?([a-zA-Z-]+)")
+    base = _signal()
+    active = {**base, "status": "ACTIVE", "filled_at": base["created_at"], "trail_stop": 1.10}
+    texts = {
+        "signal": format_signal(base),
+        "fill": format_update(active, fill_note(active)),
+        "be": format_update(active, stop_note(active, 1.10, "BE"), label="➖ беззбиток"),
+        "trail": format_update(active, stop_note(active, 1.095, "TRAIL"), label="📈 трейлінг стопу"),
+        "stop": format_update({**active, "status": "SL_HIT", "r_result": -1.0,
+                               "resolution": {"exit_kind": "SL"}}, "SL досягнуто."),
+    }
+    bad = {name: sorted({t.lower() for t in tag_re.findall(text)} - allowed)
+           for name, text in texts.items()}
+    bad = {k: v for k, v in bad.items() if v}
+    return not bad, "усі теги підтримуються" if not bad else f"заборонені: {bad}"
+
+
+def test_markup_rejection_falls_back_to_plain_text() -> tuple[bool, str]:
+    """A markup error must degrade the message, not lose it.
+
+    Telegram rejects the entire message when one tag is unsupported. Losing a
+    break-even instruction because of a formatting detail is unacceptable, so send()
+    retries the same text as plain text on a 400 parse error.
+    """
+    import io
+    import json as _json
+    import urllib.error
+    import notify as _notify
+
+    calls = []
+
+    class FakeResp:
+        def __init__(self, body):
+            self.body = body
+
+        def read(self):
+            return _json.dumps(self.body).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=20):
+        body = _json.loads(req.data.decode())
+        calls.append(body)
+        if body.get("parse_mode") == "HTML":
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(_json.dumps({"ok": False, "description":
+                    "Bad Request: can't parse entities: unsupported start tag"}).encode()))
+        return FakeResp({"ok": True, "result": {}})
+
+    saved = _notify.urllib.request.urlopen
+    _notify.urllib.request.urlopen = fake_urlopen
+    try:
+        ok, err = _notify.send("TOKEN", "1", "<b>EUR/USD</b> \n<sub>x</sub> &amp; y")
+    finally:
+        _notify.urllib.request.urlopen = saved
+    plain_ok = len(calls) == 2 and "parse_mode" not in calls[1] and "<sub>" not in calls[1]["text"]
+    return bool(ok and plain_ok), f"ok={ok}, спроб={len(calls)}, без розмітки={plain_ok}"
+
+
 def test_no_probability_claims() -> tuple[bool, str]:
     text = format_signal(_signal()).lower()
     forbidden = ["ймовірність", "probability", "впевненість 9", "100% win", "гарант"]
@@ -2178,6 +2257,8 @@ TESTS = [
     ("Signal template completeness", test_signal_template),
     ("Signal stays short", test_signal_stays_short),
     ("Card names the real exit rule", test_card_never_promises_an_absent_exit_rule),
+    ("Trade messages use supported tags", test_trade_messages_use_only_supported_tags),
+    ("Markup error falls back to plain text", test_markup_rejection_falls_back_to_plain_text),
     ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
     ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
     ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),
