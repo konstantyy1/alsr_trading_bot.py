@@ -1414,6 +1414,54 @@ def test_markup_rejection_falls_back_to_plain_text() -> tuple[bool, str]:
     return bool(ok and plain_ok), f"ok={ok}, спроб={len(calls)}, без розмітки={plain_ok}"
 
 
+def test_exhausted_queue_is_unblocked_by_a_version_change() -> tuple[bool, str]:
+    """A message that burned its attempt budget must not stay stuck forever.
+
+    Live case 2026-12-03: two trade messages failed 20 times against the <sub> markup
+    defect. After 2.8.5 fixed the formatter, /health still reported pending_messages: 2
+    and never moved - outbox_take skips rows at the cap, so the corrected code could
+    never reach them. Two things fix it: a stale row is retried after a quiet period,
+    and a version change resets the budget.
+    """
+    import tempfile
+    import store as _store
+    from scan import _flush_outbox
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.outbox_add("fill:T2", "signal_update", "<b>text</b>", "T2", "bad entities")
+    for _ in range(20):
+        store.outbox_fail("fill:T2", "can't parse entities")
+
+    hidden = len(store.outbox_take(limit=10))          # at the cap: invisible
+    stale = len(store.outbox_take(limit=10, stale_hours=-1))  # quiet long enough
+    if hidden != 0 or stale != 1:
+        return False, f"до скидання: видно={hidden}, застаріле={stale}"
+
+    sent = []
+    import notify as _notify
+    import scan as _scan
+    saved_send, saved_ready = _notify.send, _scan.telegram_ready
+    _notify.send = lambda tok, chat, text: (sent.append(text), (True, None))[1]
+    _scan.notify = _notify
+    _scan.telegram_ready = lambda s: True
+    try:
+        class R:
+            telegram_sent = 0
+            telegram_errors: list = []
+            telegram_skipped = 0
+
+        r = R()
+        _flush_outbox(store, r)
+        left = store.outbox_count()
+        r2 = R()
+        _flush_outbox(store, r2)
+        ok = (r.telegram_sent == 1 and left == 0 and len(sent) == 1
+              and r2.telegram_sent == 0 and store.outbox_count() == 0)
+        return ok, f"видно={hidden}, після зміни версії надіслано={r.telegram_sent}, у черзі={left}, дубль={r2.telegram_sent}"
+    finally:
+        _notify.send, _scan.telegram_ready = saved_send, saved_ready
+
+
 def test_no_probability_claims() -> tuple[bool, str]:
     text = format_signal(_signal()).lower()
     forbidden = ["ймовірність", "probability", "впевненість 9", "100% win", "гарант"]
@@ -2259,6 +2307,7 @@ TESTS = [
     ("Card names the real exit rule", test_card_never_promises_an_absent_exit_rule),
     ("Trade messages use supported tags", test_trade_messages_use_only_supported_tags),
     ("Markup error falls back to plain text", test_markup_rejection_falls_back_to_plain_text),
+    ("Exhausted queue unblocks on version change", test_exhausted_queue_is_unblocked_by_a_version_change),
     ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
     ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
     ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),

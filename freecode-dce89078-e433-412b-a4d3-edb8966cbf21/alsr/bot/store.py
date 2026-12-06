@@ -12,7 +12,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCHEMA_PG = """
 CREATE TABLE IF NOT EXISTS signals (
@@ -447,19 +447,57 @@ class Store:
                     (key, kind, signal_id, text, self._now().isoformat(), error, self._now().isoformat()),
                 )
 
-    def outbox_take(self, limit: int = 5, max_attempts: int = 20) -> list[dict]:
+    def outbox_take(self, limit: int = 5, max_attempts: int = 20,
+                    stale_hours: int = 6) -> list[dict]:
         """Messages waiting to be retried, oldest first, with an attempt cap.
 
         The cap exists so a permanently undeliverable message (a chat that blocked the
         bot, a deleted chat id) cannot be retried forever and crowd out new ones.
+
+        A capped message is not lost, though: it is picked up again once its last
+        attempt is older than ``stale_hours``. Without that, a message that exhausted
+        the cap stayed in the table forever - invisible to _flush_outbox, yet counted
+        by /health, so the owner saw "pending_messages: 2" that could never clear.
+        That is exactly what happened to two live trade messages killed by the <sub>
+        markup defect: they burned all 20 attempts against a broken formatter and then
+        had no path back once the formatter was fixed.
+        """
+        self.init()
+        cutoff = self._now() - timedelta(hours=stale_hours)
+        cutoff_value = cutoff.isoformat() if self.backend == "sqlite" else cutoff
+        with self._conn() as conn:
+            cur = conn.cursor()
+            if self.backend == "postgres":
+                cur.execute(f"SELECT * FROM outbox WHERE attempts < {int(max_attempts)} "
+                            f"OR last_try_at IS NULL OR last_try_at < %s "
+                            f"ORDER BY created_at LIMIT {int(limit)}", (cutoff_value,))
+            else:
+                cur.execute(f"SELECT * FROM outbox WHERE attempts < {int(max_attempts)} "
+                            f"OR last_try_at IS NULL OR last_try_at < ? "
+                            f"ORDER BY created_at LIMIT {int(limit)}", (cutoff_value,))
+            rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def outbox_reset_attempts(self) -> int:
+        """Give every queued message a fresh attempt budget; returns rows touched.
+
+        A message can burn its whole budget against a defect that is fixed in the next
+        release. Without a reset the fix never reaches it, because the scheduler no
+        longer picks it up - the queue looks stuck while the code is already correct.
         """
         self.init()
         with self._conn() as conn:
             cur = conn.cursor()
-            cur.execute(f"SELECT * FROM outbox WHERE attempts < {int(max_attempts)} "
-                        f"ORDER BY created_at LIMIT {int(limit)}")
-            rows = cur.fetchall()
-        return [dict(r) for r in rows]
+            cur.execute("SELECT COUNT(*) AS n FROM outbox")
+            row = cur.fetchone()
+            count = 0
+            if row is not None:
+                try:
+                    count = int(row["n"])
+                except (TypeError, KeyError, IndexError):
+                    count = int(row[0])
+            cur.execute("UPDATE outbox SET attempts = 0, last_try_at = NULL")
+        return count
 
     def outbox_done(self, key: str) -> None:
         self.init()

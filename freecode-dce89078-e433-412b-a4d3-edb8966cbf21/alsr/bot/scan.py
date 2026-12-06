@@ -106,6 +106,19 @@ def _flush_outbox(store: Store, result: "ScanResult", limit: int = 5) -> None:
     """
     if not telegram_ready(store):
         return
+    # A message can spend its whole attempt budget against a defect that is fixed in
+    # the next release. On a version change, hand every queued message a fresh budget,
+    # otherwise the fix silently never reaches it and /health shows a pending count
+    # that cannot go down.
+    try:
+        from api import VERSION as _running
+        if store.state().get("outbox_version") != _running:
+            reset = store.outbox_reset_attempts()
+            store.set_state(outbox_version=_running)
+            if reset:
+                store.log("info", "telegram", f"Нова версія {_running}: {reset} повідомлень у черзі отримали нові спроби")
+    except Exception as exc:  # noqa: BLE001
+        store.log("warn", "telegram", f"Не вдалось скинути лічильник спроб черги: {exc}")
     try:
         pending = store.outbox_take(limit=limit)
     except Exception as exc:  # noqa: BLE001
