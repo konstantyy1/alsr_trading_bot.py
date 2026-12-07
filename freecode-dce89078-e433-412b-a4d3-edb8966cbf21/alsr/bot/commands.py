@@ -34,12 +34,41 @@ HELP_TEXT = "\n".join([
     "",
     "<b>Керування</b>",
     "/status — стан системи",
+    "/scan — запустити скан зараз (якщо розклад мовчить)",
     "/pause — зупинити нові сигнали",
     "/resume — відновити",
     "/help — цей список",
     "",
     "<i>Аналітика, не наказ брокеру.</i>",
 ])
+
+
+def _scan_health_line(store: Store) -> str:
+    """One line about the scheduler, using the same rule as /health.
+
+    Commands reach this service even when the scheduler has stopped calling it,
+    because Telegram posts to the webhook. That makes /status the place where the
+    owner can notice three silent days, so it has to say the age out loud and not
+    just print "Останній успіх: <date>" that nobody compares with today.
+    """
+    from datetime import timezone as _tz
+
+    state = store.state()
+    stamp = state.get("last_ok_at")
+    if not stamp:
+        return "⚠️ Сканування: ще не було жодного скану — перевір розклад"
+    try:
+        parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_tz.utc)
+        age = int((datetime.now(_tz.utc) - parsed).total_seconds() // 60)
+    except (TypeError, ValueError):
+        return f"Сканування: {_fmt_iso(stamp)}"
+    limit = max(int(ENV.poll_interval_min or 5), 1) * 3
+    if age > limit:
+        return (f"⚠️ Сканування: останній скан {age} хв тому (норма ~{ENV.poll_interval_min} хв) — "
+                "розклад не викликає бота")
+    return f"Сканування: останній скан {age} хв тому"
 
 
 def handle_command(store: Store, text: str) -> str:
@@ -68,6 +97,7 @@ def handle_command(store: Store, text: str) -> str:
             f"Сигнали: {'⏸ пауза' if state.get('paused') else '▶️ активні'}",
             f"Останній запуск: {_fmt_iso(state.get('last_run_at'))}",
             f"Останній успіх: {_fmt_iso(state.get('last_ok_at'))}",
+            _scan_health_line(store),
             f"Запусків сьогодні: {state.get('runs_today', 0)}",
             "",
             "<b>Правила</b>",
@@ -93,6 +123,30 @@ def handle_command(store: Store, text: str) -> str:
         if logs:
             lines.append("\n<b>Останні логи</b>")
             lines.extend(f"• {_fmt_iso(l['at'])} {l['level']} {l['scope']}: {notify._esc(l['message'])}" for l in logs)
+        return "\n".join(lines)
+
+    if cmd == "/scan":
+        # A manual scan, on demand. The scheduler is an external service and it can
+        # stop without telling anyone; this is the way to run a cycle when it does,
+        # without waiting for a deploy or a dashboard login.
+        from scan import run_scan
+
+        result = run_scan(store, send=True)
+        lines = [
+            "<b>Скан запущено вручну</b>",
+            f"Вердикт: <b>{result.verdict}</b> · дані: {result.status}",
+        ]
+        if result.created:
+            lines.append(f"Нові сигнали: {', '.join(result.created)}")
+        if result.updates:
+            lines.append(f"Оновлено угод: {len(result.updates)}")
+        if result.telegram_sent:
+            lines.append(f"Надіслано повідомлень: {result.telegram_sent}")
+        if result.telegram_errors:
+            lines.append(f"❌ Telegram: {notify._esc(result.telegram_errors[0])}")
+        if result.details:
+            lines.extend(f"• {notify._esc(d)}" for d in result.details[:4])
+        lines.append(f"<i>{result.duration_ms} мс</i>")
         return "\n".join(lines)
 
     if cmd in ("/now", "/bias"):

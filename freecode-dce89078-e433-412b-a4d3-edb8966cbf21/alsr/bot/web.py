@@ -248,26 +248,91 @@ def _self_test(force: bool = False) -> dict:
 
 
 # --------------------------------------------------------------------------- routes
-def route_health(environ, start_response):
-    store = _STORE
-    state = store.state()
-    ok = bool(state.get("last_ok_at"))
-    # The outbox count belongs here, not only in /status: a trade whose messages never
-    # arrived looks exactly like a healthy bot, and /health is the one page the owner
-    # can open without a token. "pending_messages" makes that state visible.
+def _scan_age_minutes(state: dict, now: datetime | None = None) -> float | None:
+    """How long ago the last successful scan finished, in minutes.
+
+    None means no scan has ever completed. Anything above three intervals means the
+    scheduler has stopped calling this service, which is a different failure from the
+    bot being wrong: on 2026-12-06 the service answered every request while its last
+    successful scan was three days old, and /health still said "ok": true. That made a
+    dead scheduler look exactly like a quiet market.
+    """
+    stamp = state.get("last_ok_at")
+    if not stamp:
+        return None
     try:
-        pending_messages = _STORE.outbox_count()
+        parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return round(((now or datetime.now(timezone.utc)) - parsed).total_seconds() / 60.0, 1)
+
+
+def _health_report(store=None, now: datetime | None = None) -> dict:
+    """The truth about this service, in a shape both a human and a monitor can read.
+
+    "ok" has been split in two on purpose. `alive` says the process answers requests;
+    `status` says whether the thing the bot is for - scheduled scans - is actually
+    happening. They were the same field before, so a dead cron looked healthy.
+    """
+    store = store or _STORE
+    state = store.state()
+    now = now or datetime.now(timezone.utc)
+    age = _scan_age_minutes(state, now)
+    interval = max(int(ENV.poll_interval_min or 5), 1)
+    stale_after = interval * 3
+
+    if age is None:
+        status = "never"
+        hint = ("Жодного скану ще не було. Перевір cron-job.org: розклад має викликати "
+                "POST /api/scan із Bearer-токеном.")
+    elif age > stale_after:
+        status = "stale"
+        hint = (f"Останній скан був {int(age)} хв тому (норма — кожні {interval} хв). "
+                "Сервіс живий, але розклад його не викликає: перевір, чи завдання в "
+                "cron-job.org увімкнене і не вимкнене після невдалих спроб.")
+    else:
+        status = "ok"
+        hint = ""
+
+    try:
+        pending_messages = store.outbox_count()
     except Exception:  # noqa: BLE001 - health must answer even with a broken store
         pending_messages = None
-    return _json(environ, start_response, 200, {
-        "ok": True,
+
+    return {
+        "alive": True,
+        "status": status,
+        "scan_age_min": age,
+        "stale_after_min": stale_after,
+        "last_ok_at": state.get("last_ok_at"),
+        "last_error": state.get("last_error"),
+        "pending_messages": pending_messages,
+        "hint": hint,
+    }
+
+
+def route_health(environ, start_response):
+    """Liveness for Render, freshness for the owner.
+
+    Always HTTP 200 for the plain path: Render's health check restarts the service on
+    any error code, and restarting cannot fix a scheduler that is not calling. The
+    truthful state is in the body, and `?strict=1` returns 503 for external monitoring
+    that would rather be paged than read JSON.
+    """
+    query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""))
+    report = _health_report()
+    strict = (query.get("strict") or [""])[0].lower() in ("1", "true", "yes")
+    body = {
+        "ok": report["status"] == "ok",
         "service": "alsr-terminal",
         "version": api.VERSION,
         "time": datetime.now(timezone.utc).isoformat(),
-        "last_ok_at": state.get("last_ok_at"),
-        "has_run": ok,
-        "pending_messages": pending_messages,
-    })
+        **report,
+    }
+    code = 503 if strict and report["status"] != "ok" else 200
+    return _json(environ, start_response, code, body)
 
 
 def route_root(environ, start_response):

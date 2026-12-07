@@ -1462,6 +1462,74 @@ def test_exhausted_queue_is_unblocked_by_a_version_change() -> tuple[bool, str]:
         _notify.send, _scan.telegram_ready = saved_send, saved_ready
 
 
+def test_health_admits_a_stale_scheduler() -> tuple[bool, str]:
+    """A live service with a dead scheduler must not report itself healthy.
+
+    On 2026-12-06 the service answered every request in 0.1 s while its last successful
+    scan was three days old, and /health still said "ok": true. The scheduler is an
+    external cron, so "the process is up" and "scans happen" are different facts and
+    must be reported separately.
+    """
+    import os
+    import tempfile
+    from datetime import datetime, timedelta, timezone as _tz
+    from store import Store
+    import web
+
+    saved = web._STORE
+    store = Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    web._STORE = store
+    try:
+        fresh = web._health_report(store, datetime.now(_tz.utc))
+        store.set_state(last_ok_at=(datetime.now(_tz.utc) - timedelta(minutes=5)).isoformat())
+        ok = web._health_report(store)
+        store.set_state(last_ok_at=(datetime.now(_tz.utc) - timedelta(days=3)).isoformat())
+        stale = web._health_report(store)
+        never_ok = fresh["status"] == "never" and fresh["alive"] is True
+        fresh_ok = ok["status"] == "ok" and ok["hint"] == ""
+        stale_ok = (stale["status"] == "stale" and stale["scan_age_min"] > 4000
+                    and "розклад" in stale["hint"])
+
+        def call(qs=""):
+            out = {}
+            body = b"".join(web.application(
+                {"PATH_INFO": "/health", "REQUEST_METHOD": "GET", "QUERY_STRING": qs},
+                lambda s, h: out.update(st=s)))
+            return out["st"], body.decode()
+
+        status_plain, body_plain = call()
+        status_strict, _ = call("strict=1")
+        http_ok = status_plain.startswith("200") and status_strict.startswith("503")
+        return (never_ok and fresh_ok and stale_ok and http_ok,
+                f"never={fresh['status']}, свіжий={ok['status']}, старий={stale['status']}, "
+                f"HTTP {status_plain[:3]}/{status_strict[:3]}")
+    finally:
+        web._STORE = saved
+
+
+def test_status_reports_scan_age_and_manual_scan_exists() -> tuple[bool, str]:
+    """The owner must be able to notice silence and to break it from Telegram.
+
+    Telegram reaches the service through the webhook, so a command works even when the
+    cron does not. /status now says the scan age out loud, and /scan runs a cycle on
+    demand - the two things missing when three days passed unnoticed.
+    """
+    import tempfile
+    from datetime import datetime, timedelta, timezone as _tz
+    from store import Store
+    import commands
+
+    store = Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    silent = [l for l in commands.handle_command(store, "/status").splitlines()
+              if "Сканування" in l]
+    store.set_state(last_ok_at=(datetime.now(_tz.utc) - timedelta(days=3)).isoformat())
+    aged = [l for l in commands.handle_command(store, "/status").splitlines()
+            if "Сканування" in l]
+    warns = bool(silent and "⚠️" in silent[0]) and bool(aged and "⚠️" in aged[0] and "⚠️" in aged[0])
+    ok = warns and "/scan" in commands.HELP_TEXT
+    return ok, f"без скану={silent[:1]}, старий={aged[:1]}, /scan у довідці={'/scan' in commands.HELP_TEXT}"
+
+
 def test_no_probability_claims() -> tuple[bool, str]:
     text = format_signal(_signal()).lower()
     forbidden = ["ймовірність", "probability", "впевненість 9", "100% win", "гарант"]
@@ -2308,6 +2376,8 @@ TESTS = [
     ("Trade messages use supported tags", test_trade_messages_use_only_supported_tags),
     ("Markup error falls back to plain text", test_markup_rejection_falls_back_to_plain_text),
     ("Exhausted queue unblocks on version change", test_exhausted_queue_is_unblocked_by_a_version_change),
+    ("Health admits a stale scheduler", test_health_admits_a_stale_scheduler),
+    ("Status shows scan age, /scan exists", test_status_reports_scan_age_and_manual_scan_exists),
     ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
     ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
     ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),
