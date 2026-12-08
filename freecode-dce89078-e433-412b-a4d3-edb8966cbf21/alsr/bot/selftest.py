@@ -1530,6 +1530,116 @@ def test_status_reports_scan_age_and_manual_scan_exists() -> tuple[bool, str]:
     return ok, f"без скану={silent[:1]}, старий={aged[:1]}, /scan у довідці={'/scan' in commands.HELP_TEXT}"
 
 
+def test_internal_scheduler_runs_without_an_external_cron() -> tuple[bool, str]:
+    """A scan must happen without waiting for cron-job.org.
+
+    For three days on 2026-12-06 nothing ran a cycle because the only trigger was an
+    external task, and no code path could produce one on its own. The internal thread
+    removes that single point of failure; this test drives one tick directly instead of
+    waiting a real interval.
+    """
+    import types
+    import scan as _scan
+    import scheduler
+
+    calls = []
+
+    def fake_run(store, send=True):
+        calls.append(send)
+        return types.SimpleNamespace(
+            at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            verdict="OK", status="OK", created=[], updates=[], details=[],
+            telegram_sent=0, telegram_skipped=0, telegram_errors=[], duration_ms=1)
+
+    saved = _scan.run_scan
+    _scan.run_scan = fake_run
+    try:
+        before = scheduler.status()["runs"]
+        scheduler._one_scan(store=None)
+        after = scheduler.status()
+        ran = after["runs"] == before + 1 and len(calls) == 1 and after["last_scan_at"]
+        text = f"викликів={len(calls)}, запусків={after['runs']}, час={bool(after['last_scan_at'])}"
+        return bool(ran), text
+    finally:
+        _scan.run_scan = saved
+
+
+def test_catch_up_only_when_the_gap_is_real() -> tuple[bool, str]:
+    """The first sign of life after a gap closes it; a fresh system is left alone.
+
+    This is what makes writing /status to the bot enough to revive a silent service:
+    the request wakes the process and the gap is filled immediately, instead of waiting
+    for the next tick of a scheduler that may be dead.
+    """
+    import tempfile
+    import time
+    from datetime import datetime, timedelta, timezone as _tz
+    from store import Store
+    import scheduler
+
+    store = Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    fired = []
+
+    original_one_scan = scheduler._one_scan
+    scheduler._one_scan = lambda st: fired.append(1)
+    try:
+        store.set_state(last_ok_at=datetime.now(_tz.utc).isoformat())
+        fresh = scheduler.catch_up(store, stale_min=10)
+        time.sleep(0.05)
+        fresh_fired = list(fired)
+
+        fired.clear()
+        store.set_state(last_ok_at=(datetime.now(_tz.utc) - timedelta(hours=6)).isoformat())
+        stale = scheduler.catch_up(store, stale_min=10)
+        for _ in range(50):
+            if fired:
+                break
+            time.sleep(0.02)
+        stale_fired = list(fired)
+    finally:
+        scheduler._one_scan = original_one_scan
+
+    ok = (fresh is False and fresh_fired == [] and stale is True and len(stale_fired) == 1)
+    return ok, f"свіжий={fresh}/{len(fresh_fired)}, старий={stale}/{len(stale_fired)}"
+
+
+def test_tests_never_start_the_scheduler_thread() -> tuple[bool, str]:
+    """Calling the WSGI app directly must not spawn a scanning thread.
+
+    The thread is gated on SERVER_SOFTWARE, which every real server sets and a test
+    harness does not. Without the gate, running the suite would start background
+    scans against the live feed and make the results depend on the network.
+    """
+    import os
+    import tempfile
+    import web
+    from store import Store
+
+    saved = web._STORE
+    web._STORE = Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    try:
+        web.application({"PATH_INFO": "/health", "REQUEST_METHOD": "GET",
+                         "QUERY_STRING": ""}, lambda s, h: None)
+        bare = web.scheduler.status()["running"]
+
+        def fake_start(store):
+            return True
+
+        saved_start = web.scheduler.start
+        web.scheduler.start = fake_start
+        try:
+            web.application({"PATH_INFO": "/health", "REQUEST_METHOD": "GET",
+                             "QUERY_STRING": "", "SERVER_SOFTWARE": "wsgiref"},
+                            lambda s, h: None)
+            real = web.scheduler.status()["enabled"]
+        finally:
+            web.scheduler.start = saved_start
+        ok = bare is False and real is True
+        return ok, f"без сервера потік={bare}, планувальник увімкнений={real}"
+    finally:
+        web._STORE = saved
+
+
 def test_no_probability_claims() -> tuple[bool, str]:
     text = format_signal(_signal()).lower()
     forbidden = ["ймовірність", "probability", "впевненість 9", "100% win", "гарант"]
@@ -2378,6 +2488,9 @@ TESTS = [
     ("Exhausted queue unblocks on version change", test_exhausted_queue_is_unblocked_by_a_version_change),
     ("Health admits a stale scheduler", test_health_admits_a_stale_scheduler),
     ("Status shows scan age, /scan exists", test_status_reports_scan_age_and_manual_scan_exists),
+    ("Internal scheduler runs without cron", test_internal_scheduler_runs_without_an_external_cron),
+    ("Catch-up only on a real gap", test_catch_up_only_when_the_gap_is_real),
+    ("Tests never start the scheduler", test_tests_never_start_the_scheduler_thread),
     ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
     ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
     ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),

@@ -32,6 +32,7 @@ from store import Store
 
 import api
 import notify
+import scheduler
 from selftest import run_all
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -41,6 +42,11 @@ _STORE = Store(ENV.database_url)
 _STORE_LOCK = threading.Lock()
 _SELF_TEST_CACHE: dict = {"at": 0.0, "report": None}
 _SCANNING = threading.Lock()
+# The scheduler is started at most once per process, from the first real request.
+_SCHEDULER_NOTE: dict = {"announced": False}
+# True only when requests are served by a real WSGI server. Tests call the application
+# directly, so this stays False and no background scan is ever started from a test.
+_REAL_SERVER: dict = {"seen": False}
 _WEBHOOK_CHECKED_AT: float = 0.0
 
 
@@ -309,6 +315,7 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
         "last_ok_at": state.get("last_ok_at"),
         "last_error": state.get("last_error"),
         "pending_messages": pending_messages,
+        "scheduler": scheduler.status(),
         "hint": hint,
     }
 
@@ -575,12 +582,47 @@ GET_ROUTES = {
 PUBLIC_ROUTES = {"/health"}
 
 
+def _boot(environ) -> None:
+    """Start the internal scheduler and catch up on a gap, once per process.
+
+    Tied to a real WSGI server rather than to import time: `SERVER_SOFTWARE` is set by
+    wsgiref, gunicorn and every other server, and is absent when tests call the
+    application directly, so a test run never spawns a scanning thread.
+
+    The catch-up matters more than the thread. On a free instance that sleeps, the
+    process is only awake while a request is in flight; a scan fired from the first
+    authenticated request means writing /status to the bot revives a silent system
+    instead of waiting for an external cron that may already be dead.
+    """
+    if not environ.get("SERVER_SOFTWARE"):
+        return
+    _REAL_SERVER["seen"] = True
+    try:
+        started = scheduler.start(_STORE)
+        if started and not _SCHEDULER_NOTE["announced"]:
+            _SCHEDULER_NOTE["announced"] = True
+            _STORE.log("info", "scheduler", "Планувальник піднявся разом із сервісом")
+    except Exception as exc:  # noqa: BLE001 - never block a request on the scheduler
+        _STORE.log("warn", "scheduler", f"Не вдалось запустити планувальник: {exc}")
+
+
 def application(environ, start_response):
     path = environ.get("PATH_INFO", "/") or "/"
     method = environ.get("REQUEST_METHOD", "GET").upper()
     query = urllib.parse.parse_qs(environ.get("QUERY_STRING", ""))
 
+    # Any request may be the first after a cold start, so the scheduler is booted here
+    # and not only on the paths that happen to be authenticated.
+    _boot(environ)
+
     if path.startswith("/telegram/"):
+        # Telegram already proved it is the real bot (secret token checked inside), and
+        # a command means the owner is looking at the system: a good moment to catch up.
+        if _REAL_SERVER["seen"]:
+            try:
+                scheduler.catch_up(_STORE)
+            except Exception:  # noqa: BLE001
+                pass
         return route_telegram(environ, start_response, path[len("/telegram/"):])
 
     # Self-heal: keep the webhook pointing at this service. Telegram queues commands
@@ -591,6 +633,12 @@ def application(environ, start_response):
             register_webhook_if_needed(environ)
         except Exception:  # noqa: BLE001 - never block a request on this
             pass
+        # An authenticated visit is proof the owner is here; use it to close a gap.
+        if _REAL_SERVER["seen"]:
+            try:
+                scheduler.catch_up(_STORE)
+            except Exception:  # noqa: BLE001
+                pass
 
     if path == "/":
         if _authorized(environ, query):

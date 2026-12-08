@@ -58,6 +58,14 @@ class ScanResult:
 
 
 _RUN_LOCK = threading.Lock()
+# Set while a cycle is executing, so a second trigger (internal scheduler, external
+# cron, a manual /scan) can see that work is already under way.
+_RUNNING = threading.Event()
+
+
+def is_running() -> bool:
+    """True while a scan cycle is in progress in this process."""
+    return _RUNNING.is_set()
 
 
 def snapshot_frames(snap: Snapshot) -> dict:
@@ -243,6 +251,7 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
     started = datetime.now(timezone.utc)
 
     with _RUN_LOCK:
+        _RUNNING.set()
         try:
             snap = build_snapshot()
             result.status = snap.quality.status
@@ -490,6 +499,8 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             result.details = [f"Помилка сканування: {exc}"]
             result.duration_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
             return result
+        finally:
+            _RUNNING.clear()
 
 
 def _quiet_for_minutes(store: Store, minutes: int, now: datetime | None = None) -> bool:
