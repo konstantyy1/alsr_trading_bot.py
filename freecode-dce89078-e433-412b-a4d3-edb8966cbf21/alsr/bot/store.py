@@ -516,6 +516,21 @@ class Store:
                         (error, self._now(), key) if self.backend == "postgres"
                         else (error, self._now().isoformat(), key))
 
+    def outbox_exists(self, key: str) -> bool:
+        """Is this exact message already waiting in the retry queue?
+
+        The delivery guard needs to tell three states apart for one message:
+        already sent (a row in ``messages``), waiting to be sent (a row here), and
+        never sent at all (neither). Only the third case means the owner may have
+        been left without the message, so the guard must not resend in the second.
+        """
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM outbox WHERE key = %s" if self.backend == "postgres"
+                        else "SELECT 1 FROM outbox WHERE key = ?", (key,))
+            return cur.fetchone() is not None
+
     def outbox_count(self) -> int:
         self.init()
         with self._conn() as conn:

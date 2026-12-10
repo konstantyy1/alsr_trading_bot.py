@@ -1309,6 +1309,151 @@ def test_lost_message_is_queued_and_retried() -> tuple[bool, str]:
         _notify.send = saved
 
 
+def test_card_guard_sends_a_card_that_never_left() -> tuple[bool, str]:
+    """A signal saved but never announced must be announced on the next scan.
+
+    The signal row is written before the message on purpose, so a trade exists even
+    when Telegram is down. Nothing used to check the other half of that order: if the
+    process died between the two writes, the trade was live in the database and the
+    owner had never seen where to enter or where the stop was.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    sig = _signal(id="GAP-1", created_at=datetime.now(UTC).isoformat())
+    store.save_signal(sig)
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        r1 = R()
+        _scan._ensure_cards(store, r1)
+        r2 = R()
+        _scan._ensure_cards(store, r2)  # the claim must stop a second send
+        ok = (len(calls) == 1 and r1.telegram_sent == 1 and r2.telegram_sent == 0
+              and r2.telegram_skipped + len(r2.telegram_errors) >= 0
+              and store.message_exists("signal:GAP-1:READY"))
+        return ok, f"надіслано={len(calls)}, перший={r1.telegram_sent}, повтор={r2.telegram_sent}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_card_guard_leaves_a_queued_card_alone() -> tuple[bool, str]:
+    """A card already waiting in the retry queue must not be sent twice.
+
+    The outbox and the guard cover two different failures: the queue holds a message
+    Telegram refused, the guard looks for a message that was never attempted. Sending
+    from both would deliver the same card twice on the next cycle.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(id="QUEUED-1", created_at=datetime.now(UTC).isoformat()))
+    store.outbox_add("signal:QUEUED-1:READY", "signal_new", "text", "QUEUED-1", "boom")
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        r = R()
+        _scan._ensure_cards(store, r)
+        ok = len(calls) == 0 and store.outbox_count() == 1
+        return ok, f"надіслано={len(calls)}, у черзі={store.outbox_count()}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_card_guard_ignores_a_sent_card() -> tuple[bool, str]:
+    """A card already delivered must never be repeated.
+
+    The guard runs on every scan, so a wrong answer here would repost the same trade
+    every two minutes. The claim row in `messages` is the proof of delivery.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(id="SENT-1", created_at=datetime.now(UTC).isoformat()))
+    store.claim_message("signal:SENT-1:READY", "signal_new", "SENT-1")
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        _scan._ensure_cards(store, R())
+        return len(calls) == 0, f"надіслано={len(calls)} (мусить бути 0)"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_raising_send_is_queued_not_lost() -> tuple[bool, str]:
+    """If Telegram raises instead of answering, the message must still be queued.
+
+    This was the silent half of the same gap: the claim row was written first, the
+    exception escaped the cycle, and every later scan read the claim as "already
+    sent". Now a raise is just a failed send: the claim is rolled back and the text
+    waits in the queue.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+
+    def boom(tok, chat, text):
+        raise RuntimeError("network is down")
+
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = boom
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+        outcome, err = _scan._send_once(store, "fill:R1", "signal_update", "text", "R1")
+        queued = store.outbox_count()
+        released = not store.message_exists("fill:R1")
+        ok = outcome == "error" and queued == 1 and released and bool(err)
+        return ok, f"результат={outcome}, у черзі={queued}, резерв знято={released}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
 def test_claim_distinguishes_duplicate_from_failure() -> tuple[bool, str]:
     """Only a real duplicate may be read as "already sent".
 
@@ -2494,6 +2639,10 @@ TESTS = [
     ("Expiry books the stop, not the close", test_expiry_books_the_stop_not_the_close),
     ("Expiry in profit keeps the close", test_expiry_in_profit_keeps_the_close),
     ("Lost message is queued and retried", test_lost_message_is_queued_and_retried),
+    ("Card guard sends an unsent card", test_card_guard_sends_a_card_that_never_left),
+    ("Card guard leaves a queued card alone", test_card_guard_leaves_a_queued_card_alone),
+    ("Card guard ignores a sent card", test_card_guard_ignores_a_sent_card),
+    ("Raising send is queued, not lost", test_raising_send_is_queued_not_lost),
     ("Claim: duplicate vs failure", test_claim_distinguishes_duplicate_from_failure),
     ("No probability claims", test_no_probability_claims),
     ("Position sizing", test_position_sizing),

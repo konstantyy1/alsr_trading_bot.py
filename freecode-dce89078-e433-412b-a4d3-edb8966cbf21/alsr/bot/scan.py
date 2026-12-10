@@ -88,7 +88,14 @@ def _send_once(store: Store, key: str, kind: str, text: str, signal_id: str | No
         return "error", f"сховище повідомлень: {exc}"
     if not claimed:
         return "skipped", None
-    ok, err = notify.send(ENV.telegram_token, chat_id(store), text)
+    try:
+        ok, err = notify.send(ENV.telegram_token, chat_id(store), text)
+    except Exception as exc:  # noqa: BLE001
+        # A raise is a failed send, not a reason to abandon the cycle. Before this,
+        # an exception here escaped to run_scan's handler AFTER the claim row had been
+        # written, so the message was never queued and every later scan read the claim
+        # as "already sent" - the card was lost with no trace beyond one error line.
+        ok, err = False, f"помилка відправки: {exc}"
     if not ok:
         try:
             store.release_message(key)
@@ -133,7 +140,12 @@ def _flush_outbox(store: Store, result: "ScanResult", limit: int = 5) -> None:
         store.log("warn", "telegram", f"Черга повідомлень недоступна: {exc}")
         return
     for item in pending:
-        ok, err = notify.send(ENV.telegram_token, chat_id(store), item["text"])
+        try:
+            ok, err = notify.send(ENV.telegram_token, chat_id(store), item["text"])
+        except Exception as exc:  # noqa: BLE001
+            # One undeliverable queued message must not abort the whole cycle: the
+            # cycle still has to manage open trades, and a raise here would skip them.
+            ok, err = False, f"помилка відправки: {exc}"
         if ok:
             store.outbox_done(item["key"])
             result.telegram_sent += 1
@@ -142,6 +154,74 @@ def _flush_outbox(store: Store, result: "ScanResult", limit: int = 5) -> None:
         result.telegram_errors.append(err or "невідома помилка Telegram")
     if pending:
         store.log("info", "telegram", f"Повторна відправка: {len(pending)} повідомлень")
+
+
+# The card is claimed under exactly this key when a new signal is issued. The guard
+# below must look for the same string, or it would resend every card every cycle.
+CARD_KEY = "signal:{sid}:READY"
+
+# How far back the guard looks. Long enough to survive an overnight gap, short enough
+# that a signal issued before this guard existed is not announced again days later.
+CARD_GUARD_HOURS = 24
+CARD_GUARD_LIMIT = 3
+
+
+def _ensure_cards(store: Store, result: "ScanResult", *,
+                  limit: int = CARD_GUARD_LIMIT,
+                  hours: int = CARD_GUARD_HOURS) -> None:
+    """Send a card whose delivery was never confirmed.
+
+    A new signal is written to the database BEFORE its Telegram message, and that
+    order is deliberate: a trade must exist even when the send fails, otherwise the
+    next scan would not see it and could issue the same setup twice. The cost of that
+    order was that nothing ever came back to check the message actually left.
+
+    Two concrete ways a card used to vanish without a trace:
+
+      * the process died between saving the signal and sending the card - a deploy,
+        an out-of-memory kill, a free instance recycled mid-scan;
+      * notify.send raised instead of returning False. The claim row was already
+        written, so every later scan read the card as "already sent" while Telegram
+        had never seen it.
+
+    Per recent signal there are only three states, and each has one right answer:
+
+      * claim in ``messages``  -> already sent, never repeat it;
+      * row in ``outbox``      -> already queued, the flush owns it, do not send twice;
+      * neither                -> the gap this function exists for: send it now.
+
+    Only signals that are still waiting for an entry or are open are considered. A
+    setup that was cancelled before its card left is history: announcing it now would
+    tell the owner to place an order the bot has already abandoned.
+    """
+    if not telegram_ready(store):
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    sent = 0
+    for sig in store.list_signals(statuses=["READY", "ACTIVE"], limit=30):
+        sid = str(sig.get("id") or "")
+        if not sid:
+            continue
+        created = _ts(sig.get("created_at"))
+        if created is not None and created < cutoff:
+            continue
+        key = CARD_KEY.format(sid=sid)
+        try:
+            if store.message_exists(key) or store.outbox_exists(key):
+                continue
+        except Exception as exc:  # noqa: BLE001 - a broken store must not end the scan
+            store.log("warn", "telegram", f"Перевірка доставки {sid}: {exc}")
+            continue
+        outcome, err = _send_once(store, key, "signal_new",
+                                  notify.format_signal(sig), sid)
+        _tally(result, outcome, err)
+        if outcome == "sent":
+            sent += 1
+            store.log("info", "telegram",
+                      f"Картка {sid} не була підтверджена — надіслана зараз")
+            result.details.append(f"Доставлено картку {sid}, відправка якої не підтвердилась.")
+        if sent >= limit:
+            break
 
 
 def _ts(value) -> datetime | None:
@@ -267,6 +347,10 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             # trade's update is never behind a brand-new signal.
             if send:
                 _flush_outbox(store, result)
+                # Then the other direction: a card that was never delivered at all,
+                # not even queued - the process died between saving the signal and
+                # sending it. The flush cannot see those, because nothing queued them.
+                _ensure_cards(store, result)
 
             # 1) Advance existing signals with real closed candles.
             open_signals = store.list_signals(statuses=list(OPEN_STATUSES), limit=20)
@@ -451,7 +535,9 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                 data_cfg=ENV.data,
             )
             result.verdict = decision.verdict
-            result.details = decision.details
+            # Keep what was already reported this cycle - a delivered card, a drained
+            # queue - instead of overwriting it with the decision's own notes.
+            result.details = list(result.details) + list(decision.details)
 
             store.log_decision({
                 "at": now,
@@ -477,7 +563,10 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                         store.save_signal(sig)          # persist BEFORE sending
                         result.created.append(sig["id"])
                         if send and telegram_ready(store):
-                            outcome, err = _send_once(store, f"signal:{sig['id']}:READY", "signal_new", notify.format_signal(sig), sig["id"])
+                            # Same key the delivery guard checks: one constant, so the
+                            # sender and the checker can never drift apart.
+                            outcome, err = _send_once(store, CARD_KEY.format(sid=sig["id"]),
+                                                      "signal_new", notify.format_signal(sig), sig["id"])
                             _tally(result, outcome, err)
                         store.log("info", "signal", f"Створено {sig['id']} {sig['side']} {sig['grade']} score={sig['score']}")
 
