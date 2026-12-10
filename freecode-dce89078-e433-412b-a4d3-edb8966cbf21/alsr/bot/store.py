@@ -448,7 +448,7 @@ class Store:
                 )
 
     def outbox_take(self, limit: int = 5, max_attempts: int = 20,
-                    stale_hours: int = 6) -> list[dict]:
+                    stale_hours: int = 1) -> list[dict]:
         """Messages waiting to be retried, oldest first, with an attempt cap.
 
         The cap exists so a permanently undeliverable message (a chat that blocked the
@@ -461,6 +461,12 @@ class Store:
         That is exactly what happened to two live trade messages killed by the <sub>
         markup defect: they burned all 20 attempts against a broken formatter and then
         had no path back once the formatter was fixed.
+
+        The quiet period started at six hours, which made a capped message arrive up to
+        six hours late - and that is exactly what the owner saw: notices about a trade
+        turning up long after the trade itself. One hour is long enough to stop a
+        permanently broken chat from crowding out new messages, and short enough that
+        a recovered queue is noticed while the trade is still open.
         """
         self.init()
         cutoff = self._now() - timedelta(hours=stale_hours)

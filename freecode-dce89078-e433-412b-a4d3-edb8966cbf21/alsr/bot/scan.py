@@ -37,7 +37,7 @@ CALENDAR_FAIL_BACKOFF_MIN = 90
 # and nothing replaced it - the point where entry blocking becomes inevitable.
 CALENDAR_STALE_DAYS = 10
 from datafeed import Snapshot, build_snapshot
-from lifecycle import OPEN_STATUSES, apply, evaluate_signal
+from lifecycle import OPEN_STATUSES, apply, entry_price_of, evaluate_signal
 from markettime import day_bounds, news_risk, session_info, utcnow
 from signals import build_signal, evaluate
 from store import Store
@@ -156,72 +156,143 @@ def _flush_outbox(store: Store, result: "ScanResult", limit: int = 5) -> None:
         store.log("info", "telegram", f"Повторна відправка: {len(pending)} повідомлень")
 
 
-# The card is claimed under exactly this key when a new signal is issued. The guard
-# below must look for the same string, or it would resend every card every cycle.
+# Delivery keys. A message is claimed under one of these strings when it is first
+# attempted, so the guard below must use exactly the same ones or it would resend
+# everything on every scan.
 CARD_KEY = "signal:{sid}:READY"
+FILL_KEY = "fill:{sid}"
+TRAIL_KEY = "trail:{sid}:{stop}"
+CLOSE_KEY = "update:{sid}:{status}"
 
 # How far back the guard looks. Long enough to survive an overnight gap, short enough
-# that a signal issued before this guard existed is not announced again days later.
-CARD_GUARD_HOURS = 24
-CARD_GUARD_LIMIT = 3
+# that a trade from before this guard existed is not announced again days later.
+MESSAGE_GUARD_HOURS = 24
+MESSAGE_GUARD_LIMIT = 6
+
+# Statuses that end a trade and therefore need a closing message. CANCELLED is absent
+# on purpose: a setup the price never reached is history, and announcing it after the
+# fact would tell the owner about an order the bot already abandoned.
+CLOSED_STATUSES = ("SL_HIT", "EXPIRED", "MANUAL_EXIT", "UNDETERMINED",
+                   "TP1_HIT", "TP2_HIT", "TP3_HIT")
 
 
-def _ensure_cards(store: Store, result: "ScanResult", *,
-                  limit: int = CARD_GUARD_LIMIT,
-                  hours: int = CARD_GUARD_HOURS) -> None:
-    """Send a card whose delivery was never confirmed.
+def _required_messages(sig: dict) -> list[tuple[str, str]]:
+    """Every message this signal's state says must exist, in the order to read them.
 
-    A new signal is written to the database BEFORE its Telegram message, and that
-    order is deliberate: a trade must exist even when the send fails, otherwise the
-    next scan would not see it and could issue the same setup twice. The cost of that
-    order was that nothing ever came back to check the message actually left.
+    The bot used to decide what to send from the *event of this scan* only: a fill was
+    announced when the fill was detected, a break-even when the stop crossed the level,
+    a close when the trade ended. That is fine while every scan succeeds, and it fails
+    in exactly the two ways the owner has now seen live:
 
-    Two concrete ways a card used to vanish without a trace:
+      * a scan that never ran. On a free instance the process is asleep between
+        requests, so a whole bar can pass unseen. The event is never re-derived from
+        the saved state, so the message is never sent - not late, never;
+      * a scan that ran but could not deliver. Before 2.8.9 the claim was written
+        first, so a raised error left the message marked as sent while Telegram had
+        never seen it.
 
-      * the process died between saving the signal and sending the card - a deploy,
-        an out-of-memory kill, a free instance recycled mid-scan;
-      * notify.send raised instead of returning False. The claim row was already
-        written, so every later scan read the card as "already sent" while Telegram
-        had never seen it.
+    A signal carries everything needed to say what should have been announced: the
+    card while it is waiting, `filled_at` for the entry, `trail_stop` for the stop
+    moves, and `resolution` for the end. Deriving the list from that state instead of
+    from the event makes a missed message recoverable instead of lost.
+    """
+    sid = str(sig.get("id") or "")
+    status = str(sig.get("status") or "")
+    if not sid:
+        return []
+    out: list[tuple[str, str]] = []
 
-    Per recent signal there are only three states, and each has one right answer:
+    # The card is only right while the entry is still ahead: it describes a limit order
+    # and names the minute the limit expires. Re-sending it for a trade that already
+    # filled would tell the owner to wait for an entry he is already in, with an expiry
+    # in the past. The fill note below carries the same numbers that matter - entry,
+    # stop, risk, break-even, trailing and the first target.
+    if status == "READY":
+        out.append((CARD_KEY.format(sid=sid), notify.format_signal(sig)))
 
-      * claim in ``messages``  -> already sent, never repeat it;
-      * row in ``outbox``      -> already queued, the flush owns it, do not send twice;
-      * neither                -> the gap this function exists for: send it now.
+    if sig.get("filled_at"):
+        # The stop the trade opened with, not one already moved: the message is about
+        # the moment the position appeared.
+        opened = {**sig, "trail_stop": sig.get("stop")}
+        out.append((FILL_KEY.format(sid=sid),
+                    notify.format_update(opened, notify.fill_note(opened))))
 
-    Only signals that are still waiting for an entry or are open are considered. A
-    setup that was cancelled before its card left is history: announcing it now would
-    tell the owner to place an order the bot has already abandoned.
+    # Stop moves are only actionable while the trade is open. Replaying "move your
+    # stop" after it closed would ask for something that no longer exists.
+    if status == "ACTIVE" and sig.get("trail_stop") is not None:
+        stop_now = float(sig["trail_stop"])
+        original = float(sig["stop"])
+        if abs(stop_now - original) / PIP >= 0.05:
+            entry = entry_price_of(sig)
+            is_be = abs(stop_now - entry) / PIP < 0.05
+            kind = "BE" if is_be else "TRAIL"
+            out.append((
+                TRAIL_KEY.format(sid=sid, stop=stop_now),
+                notify.format_update({**sig, "status": "ACTIVE"},
+                                     notify.stop_note(sig, stop_now, kind),
+                                     label="➖ беззбиток" if is_be else "📈 трейлінг стопу"),
+            ))
+
+    if status in CLOSED_STATUSES:
+        note = str((sig.get("resolution") or {}).get("note") or "")
+        out.append((CLOSE_KEY.format(sid=sid, status=status),
+                    notify.format_update(sig, note)))
+
+    return out
+
+
+def _ensure_messages(store: Store, result: "ScanResult", *,
+                     limit: int = MESSAGE_GUARD_LIMIT,
+                     hours: int = MESSAGE_GUARD_HOURS) -> None:
+    """Send any message a recent signal needs but never had confirmed.
+
+    Runs at the start of every cycle, right after the retry queue. Three states per
+    message, one right answer each:
+
+      * claim in ``messages`` -> already delivered, never repeat it;
+      * row in ``outbox``     -> already queued, the flush owns it, do not send twice;
+      * neither               -> the gap this exists for: send it now.
+
+    Signals are handled oldest first, because that is the order the owner needs them:
+    a trade that filled an hour ago and closed before he was told is repaired by
+    sending the entry, then the exit - not the other way round.
     """
     if not telegram_ready(store):
         return
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    recent: list[tuple[datetime, dict]] = []
+    try:
+        stored = store.list_signals(limit=60)
+    except Exception as exc:  # noqa: BLE001 - a broken store must not end the scan
+        store.log("warn", "telegram", f"Перевірка доставки недоступна: {exc}")
+        return
+    for sig in stored:
+        stamp = _ts(sig.get("updated_at")) or _ts(sig.get("created_at"))
+        if stamp is None or stamp < cutoff:
+            continue
+        recent.append((stamp, sig))
+    recent.sort(key=lambda pair: pair[0])
+
     sent = 0
-    for sig in store.list_signals(statuses=["READY", "ACTIVE"], limit=30):
+    for _, sig in recent:
         sid = str(sig.get("id") or "")
-        if not sid:
-            continue
-        created = _ts(sig.get("created_at"))
-        if created is not None and created < cutoff:
-            continue
-        key = CARD_KEY.format(sid=sid)
-        try:
-            if store.message_exists(key) or store.outbox_exists(key):
-                continue
-        except Exception as exc:  # noqa: BLE001 - a broken store must not end the scan
-            store.log("warn", "telegram", f"Перевірка доставки {sid}: {exc}")
-            continue
-        outcome, err = _send_once(store, key, "signal_new",
-                                  notify.format_signal(sig), sid)
-        _tally(result, outcome, err)
-        if outcome == "sent":
-            sent += 1
-            store.log("info", "telegram",
-                      f"Картка {sid} не була підтверджена — надіслана зараз")
-            result.details.append(f"Доставлено картку {sid}, відправка якої не підтвердилась.")
-        if sent >= limit:
-            break
+        for key, text in _required_messages(sig):
+            try:
+                if store.message_exists(key) or store.outbox_exists(key):
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                store.log("warn", "telegram", f"Перевірка доставки {sid}: {exc}")
+                break
+            outcome, err = _send_once(store, key, "signal_update", text, sid)
+            _tally(result, outcome, err)
+            if outcome == "sent":
+                sent += 1
+                store.log("info", "telegram",
+                          f"Непідтверджене повідомлення {key} — надіслано зараз")
+                result.details.append(
+                    f"Відновлено повідомлення {sid}: {key.split(':')[0]}.")
+            if sent >= limit:
+                return
 
 
 def _ts(value) -> datetime | None:
@@ -347,10 +418,11 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             # trade's update is never behind a brand-new signal.
             if send:
                 _flush_outbox(store, result)
-                # Then the other direction: a card that was never delivered at all,
-                # not even queued - the process died between saving the signal and
-                # sending it. The flush cannot see those, because nothing queued them.
-                _ensure_cards(store, result)
+                # Then the other direction: a message that was never delivered at all,
+                # not even queued - a scan that never ran, or a crash between saving
+                # the state and sending. The flush cannot see those, because nothing
+                # ever queued them.
+                _ensure_messages(store, result)
 
             # 1) Advance existing signals with real closed candles.
             open_signals = store.list_signals(statuses=list(OPEN_STATUSES), limit=20)

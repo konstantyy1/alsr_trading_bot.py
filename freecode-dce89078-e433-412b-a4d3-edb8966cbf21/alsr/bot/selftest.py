@@ -1323,7 +1323,8 @@ def test_card_guard_sends_a_card_that_never_left() -> tuple[bool, str]:
     import tempfile
 
     store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
-    sig = _signal(id="GAP-1", created_at=datetime.now(UTC).isoformat())
+    now_iso = datetime.now(UTC).isoformat()
+    sig = _signal(id="GAP-1", created_at=now_iso, updated_at=now_iso)
     store.save_signal(sig)
 
     calls = []
@@ -1340,9 +1341,9 @@ def test_card_guard_sends_a_card_that_never_left() -> tuple[bool, str]:
             details: list = []
 
         r1 = R()
-        _scan._ensure_cards(store, r1)
+        _scan._ensure_messages(store, r1)
         r2 = R()
-        _scan._ensure_cards(store, r2)  # the claim must stop a second send
+        _scan._ensure_messages(store, r2)  # the claim must stop a second send
         ok = (len(calls) == 1 and r1.telegram_sent == 1 and r2.telegram_sent == 0
               and r2.telegram_skipped + len(r2.telegram_errors) >= 0
               and store.message_exists("signal:GAP-1:READY"))
@@ -1381,7 +1382,7 @@ def test_card_guard_leaves_a_queued_card_alone() -> tuple[bool, str]:
             details: list = []
 
         r = R()
-        _scan._ensure_cards(store, r)
+        _scan._ensure_messages(store, r)
         ok = len(calls) == 0 and store.outbox_count() == 1
         return ok, f"надіслано={len(calls)}, у черзі={store.outbox_count()}"
     finally:
@@ -1416,7 +1417,7 @@ def test_card_guard_ignores_a_sent_card() -> tuple[bool, str]:
             telegram_errors: list = []
             details: list = []
 
-        _scan._ensure_cards(store, R())
+        _scan._ensure_messages(store, R())
         return len(calls) == 0, f"надіслано={len(calls)} (мусить бути 0)"
     finally:
         _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
@@ -1450,6 +1451,173 @@ def test_raising_send_is_queued_not_lost() -> tuple[bool, str]:
         released = not store.message_exists("fill:R1")
         ok = outcome == "error" and queued == 1 and released and bool(err)
         return ok, f"результат={outcome}, у черзі={queued}, резерв знято={released}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_guard_restores_a_missing_fill_message() -> tuple[bool, str]:
+    """A fill that was never announced must be announced, not lost.
+
+    The fill is derived from `filled_at`, not from the event of the current scan. That
+    is the difference between "this scan saw the entry" and "this trade has an entry
+    nobody was told about". The second survives a scan that never ran - a sleeping
+    free instance, a restart mid-cycle - and is repaired on the next awake cycle.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(
+        id="FILL-1", status="ACTIVE", created_at=datetime.now(UTC).isoformat(),
+        updated_at=datetime.now(UTC).isoformat(),
+        filled_at=datetime.now(UTC).isoformat(), trail_stop=1.0985))
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        _scan._ensure_messages(store, R())
+        card = store.message_exists("signal:FILL-1:READY")
+        fill = store.message_exists("fill:FILL-1")
+        fill_text = next((c for c in calls if "Вхід виконано" in c), "")
+        # No card for an already-filled trade: its "expires at" line would be in the
+        # past and read as "wait for an entry you are already in".
+        ok = len(calls) == 1 and not card and fill and bool(fill_text)
+        return ok, f"надіслано={len(calls)}, картка={card}, вхід={fill}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_guard_restores_a_missing_close_in_order() -> tuple[bool, str]:
+    """A trade that closed unseen is repaired entry-first, then exit.
+
+    The owner needs to read what happened in the order it happened. A close notice for
+    a trade whose entry he never saw is confusing; both together are usable.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(
+        id="CLOSE-1", status="SL_HIT", created_at=datetime.now(UTC).isoformat(),
+        updated_at=datetime.now(UTC).isoformat(),
+        filled_at=datetime.now(UTC).isoformat(), trail_stop=1.0985, r_result=-1.0,
+        resolution={"status": "SL_HIT", "price": 1.0985, "ts": 0,
+                    "note": "SL досягнуто на 1.09850.", "exit_kind": "SL"}))
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        _scan._ensure_messages(store, R())
+        order = [i for i, c in enumerate(calls)
+                 if "Вхід виконано" in c or "стоп" in c.lower()]
+        ok = (store.message_exists("fill:CLOSE-1")
+              and store.message_exists("update:CLOSE-1:SL_HIT")
+              and len(order) == 2 and order[0] < order[1])
+        return ok, f"надіслано={len(calls)}, порядок={order}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_guard_never_moves_a_stop_after_the_trade_closed() -> tuple[bool, str]:
+    """A closed trade gets no "move your stop" instruction.
+
+    The stop is part of the trade's history once it ends. Replaying the instruction
+    because the message was lost would ask the owner to act on a position that no
+    longer exists.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(
+        id="DONE-1", status="EXPIRED", created_at=datetime.now(UTC).isoformat(),
+        updated_at=datetime.now(UTC).isoformat(),
+        filled_at=datetime.now(UTC).isoformat(), trail_stop=1.1020, r_result=0.4,
+        resolution={"status": "EXPIRED", "price": 1.1020, "ts": 0,
+                    "note": "Максимальний час утримання 240 хв вичерпано.",
+                    "exit_kind": "TIME"}))
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        _scan._ensure_messages(store, R())
+        moved = [c for c in calls if "Пересунь стоп" in c or "Переведи стоп" in c]
+        ok = len(moved) == 0 and store.message_exists("update:DONE-1:EXPIRED")
+        return ok, f"вказівок про стоп={len(moved)}, закриття={store.message_exists('update:DONE-1:EXPIRED')}"
+    finally:
+        _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
+
+
+def test_guard_sends_a_missing_break_even() -> tuple[bool, str]:
+    """A break-even that was never announced is announced while the trade is open.
+
+    The stop sits at the entry, so the instruction is still the actionable one: the
+    trade can no longer lose, but only if the owner actually moved it.
+    """
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+    import tempfile
+
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.save_signal(_signal(
+        id="BE-1", status="ACTIVE", created_at=datetime.now(UTC).isoformat(),
+        updated_at=datetime.now(UTC).isoformat(),
+        filled_at=datetime.now(UTC).isoformat(), trail_stop=1.1005))
+
+    calls = []
+    saved_send, saved_ready, saved_notify = _notify.send, _scan.telegram_ready, _scan.notify
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    try:
+        _scan.notify = _notify
+        _scan.telegram_ready = lambda s: True
+
+        class R:
+            telegram_sent = 0
+            telegram_skipped = 0
+            telegram_errors: list = []
+            details: list = []
+
+        _scan._ensure_messages(store, R())
+        be = [c for c in calls if "Переведи стоп на беззбиток" in c]
+        ok = len(be) == 1 and store.message_exists("trail:BE-1:1.1005")
+        return ok, f"вказівок про беззбиток={len(be)}"
     finally:
         _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
 
@@ -2643,6 +2811,10 @@ TESTS = [
     ("Card guard leaves a queued card alone", test_card_guard_leaves_a_queued_card_alone),
     ("Card guard ignores a sent card", test_card_guard_ignores_a_sent_card),
     ("Raising send is queued, not lost", test_raising_send_is_queued_not_lost),
+    ("Guard restores a missing fill", test_guard_restores_a_missing_fill_message),
+    ("Guard restores a close in order", test_guard_restores_a_missing_close_in_order),
+    ("Guard never moves a stop after close", test_guard_never_moves_a_stop_after_the_trade_closed),
+    ("Guard sends a missing break-even", test_guard_sends_a_missing_break_even),
     ("Claim: duplicate vs failure", test_claim_distinguishes_duplicate_from_failure),
     ("No probability claims", test_no_probability_claims),
     ("Position sizing", test_position_sizing),
