@@ -1584,6 +1584,34 @@ def test_guard_never_moves_a_stop_after_the_trade_closed() -> tuple[bool, str]:
         _notify.send, _scan.telegram_ready, _scan.notify = saved_send, saved_ready, saved_notify
 
 
+def test_recovered_entry_is_not_dressed_as_the_exit() -> tuple[bool, str]:
+    """A recovered entry notice must read as the entry, not as a stop.
+
+    Live shape of the bug: the trade is already SL_HIT, its fill was never announced,
+    and the guard rebuilds the fill from the saved signal. Copying the whole signal
+    meant the entry message arrived headed "🛑 стоп · Результат: -1.00R" and carried
+    the exit's numbers. The entry has to be read from the trade as it was at entry.
+    """
+    import notify as _notify
+    import scan as _scan
+
+    sig = _signal(
+        id="DRESS-1", status="SL_HIT", created_at=datetime.now(UTC).isoformat(),
+        updated_at=datetime.now(UTC).isoformat(),
+        filled_at=datetime.now(UTC).isoformat(), trail_stop=1.0985, r_result=-1.0,
+        resolution={"status": "SL_HIT", "price": 1.0985, "ts": 0,
+                    "note": "SL досягнуто на 1.09850.", "exit_kind": "SL"})
+    messages = dict(_scan._required_messages(sig))
+    fill_text = _notify._strip_tags(messages.get("fill:DRESS-1", ""))
+    close_text = _notify._strip_tags(messages.get("update:DRESS-1:SL_HIT", ""))
+    ok = ("вхід виконано" in fill_text
+          and "Результат" not in fill_text
+          and "стоп" not in fill_text.splitlines()[1].lower()
+          and "Результат: -1.00R" in close_text)
+    head = [l for l in fill_text.splitlines() if l.strip()][1]
+    return ok, f"заголовок входу={head!r}, закриття містить −1.00R={'Результат: -1.00R' in close_text}"
+
+
 def test_guard_sends_a_missing_break_even() -> tuple[bool, str]:
     """A break-even that was never announced is announced while the trade is open.
 
@@ -1800,8 +1828,11 @@ def test_health_admits_a_stale_scheduler() -> tuple[bool, str]:
         stale = web._health_report(store)
         never_ok = fresh["status"] == "never" and fresh["alive"] is True
         fresh_ok = ok["status"] == "ok" and ok["hint"] == ""
+        # The hint must point at the fix, not just at the symptom: the keep-alive has
+        # to call the cheap /ping, because a slow /api/scan reads as a timeout and the
+        # keep-alive service then disables the job - which is how the bot went quiet.
         stale_ok = (stale["status"] == "stale" and stale["scan_age_min"] > 4000
-                    and "розклад" in stale["hint"])
+                    and "cron-job.org" in stale["hint"] and "/ping" in stale["hint"])
 
         def call(qs=""):
             out = {}
@@ -1818,6 +1849,70 @@ def test_health_admits_a_stale_scheduler() -> tuple[bool, str]:
                 f"HTTP {status_plain[:3]}/{status_strict[:3]}")
     finally:
         web._STORE = saved
+
+
+def test_ping_is_public_and_never_touches_the_store() -> tuple[bool, str]:
+    """The keep-alive must be answerable by a process that has nothing else working.
+
+    An external cron with a short timeout calls /ping to wake a sleeping free instance.
+    If that answer depended on the database, a broken store would take the wake-up with
+    it and the service would sleep forever. The route is public and reads nothing.
+    """
+    import web
+
+    class Broken:
+        def __getattr__(self, name):
+            raise AssertionError(f"/ping торкнувся бази: {name}")
+
+    saved = web._STORE
+    web._STORE = Broken()
+    try:
+        out = {}
+        body = b"".join(web.application(
+            {"PATH_INFO": "/ping", "REQUEST_METHOD": "GET", "QUERY_STRING": ""},
+            lambda st, headers: out.update(st=st)))
+        ok = out["st"].startswith("200") and body == b"ok"
+        return ok, f"HTTP {out['st'][:3]}, тіло={body!r}, без токена"
+    finally:
+        web._STORE = saved
+
+
+def test_health_counts_restarts() -> tuple[bool, str]:
+    """Restarts must be visible, because they separate two opposite diagnoses.
+
+    A stale scan with no restarts means the scheduler thread is not running; a stale
+    scan with many restarts means the instance is being recycled and the pings are not
+    arriving. /health has to make that difference readable from outside.
+    """
+    import tempfile
+    from datetime import datetime, timedelta, timezone as _tz
+    from store import Store
+    import web
+
+    store = Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    saved_store, saved_process = web._STORE, dict(web._PROCESS)
+    web._STORE = store
+    web._PROCESS.update({"boot_at": None, "recorded": False})
+    try:
+        now = datetime.now(_tz.utc)
+        web._record_boot(store, now - timedelta(hours=30))
+        web._record_boot(store, now)          # the flag must make this a no-op
+        summary = web._boots_summary(store, now)
+        one_boot = summary["boots_total"] == 1 and summary["boots_24h"] == 0
+
+        # A real history: the old boot drops out of the 24h window, today's stays in.
+        store.set_setting("boots", [
+            (now - timedelta(hours=30)).isoformat(),
+            (now - timedelta(hours=2)).isoformat(),
+        ])
+        summary = web._boots_summary(store, now)
+        window_ok = summary["boots_total"] == 2 and summary["boots_24h"] == 1
+        last_ok = isinstance(summary["last_boot_at"], str) and summary["last_boot_at"]
+        ok = one_boot and window_ok and bool(last_ok)
+        return ok, (f"усього стартів={summary['boots_total']}, за 24 год={summary['boots_24h']}, "
+                    f"останній={bool(last_ok)}")
+    finally:
+        web._STORE, web._PROCESS = saved_store, saved_process
 
 
 def test_status_reports_scan_age_and_manual_scan_exists() -> tuple[bool, str]:
@@ -2800,6 +2895,8 @@ TESTS = [
     ("Markup error falls back to plain text", test_markup_rejection_falls_back_to_plain_text),
     ("Exhausted queue unblocks on version change", test_exhausted_queue_is_unblocked_by_a_version_change),
     ("Health admits a stale scheduler", test_health_admits_a_stale_scheduler),
+    ("Ping is public and store-free", test_ping_is_public_and_never_touches_the_store),
+    ("Health counts restarts", test_health_counts_restarts),
     ("Status shows scan age, /scan exists", test_status_reports_scan_age_and_manual_scan_exists),
     ("Internal scheduler runs without cron", test_internal_scheduler_runs_without_an_external_cron),
     ("Catch-up only on a real gap", test_catch_up_only_when_the_gap_is_real),
@@ -2815,6 +2912,7 @@ TESTS = [
     ("Guard restores a close in order", test_guard_restores_a_missing_close_in_order),
     ("Guard never moves a stop after close", test_guard_never_moves_a_stop_after_the_trade_closed),
     ("Guard sends a missing break-even", test_guard_sends_a_missing_break_even),
+    ("Recovered entry is not dressed as the exit", test_recovered_entry_is_not_dressed_as_the_exit),
     ("Claim: duplicate vs failure", test_claim_distinguishes_duplicate_from_failure),
     ("No probability claims", test_no_probability_claims),
     ("Position sizing", test_position_sizing),

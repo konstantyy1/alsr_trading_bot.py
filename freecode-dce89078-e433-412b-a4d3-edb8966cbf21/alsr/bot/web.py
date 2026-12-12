@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 from wsgiref.simple_server import make_server
@@ -44,6 +44,10 @@ _SELF_TEST_CACHE: dict = {"at": 0.0, "report": None}
 _SCANNING = threading.Lock()
 # The scheduler is started at most once per process, from the first real request.
 _SCHEDULER_NOTE: dict = {"announced": False}
+# When this process first served a request, and whether that has been recorded yet.
+# A free instance is recycled often; counting restarts is the only way to tell "the
+# scheduler is broken" from "nobody is calling the service" (see /health).
+_PROCESS: dict = {"boot_at": None, "recorded": False}
 # True only when requests are served by a real WSGI server. Tests call the application
 # directly, so this stays False and no background scan is ever started from a test.
 _REAL_SERVER: dict = {"seen": False}
@@ -275,6 +279,57 @@ def _scan_age_minutes(state: dict, now: datetime | None = None) -> float | None:
     return round(((now or datetime.now(timezone.utc)) - parsed).total_seconds() / 60.0, 1)
 
 
+def _record_boot(store, now: datetime | None = None) -> None:
+    """Remember this process start, once, so restarts are visible from outside.
+
+    A sleeping instance and a dead scheduler look identical in one reading: the scan
+    is old. They need different actions, though - one needs a ping, the other needs a
+    look at the code. Counting restarts separates them: many restarts with fresh scans
+    mean the free instance is being recycled and the pings work; many restarts with a
+    stale scan mean the pings are not arriving at all.
+    """
+    if _PROCESS["recorded"]:
+        return
+    _PROCESS["recorded"] = True
+    now = now or datetime.now(timezone.utc)
+    _PROCESS["boot_at"] = now.isoformat()
+    try:
+        history = store.get_setting("boots", []) or []
+        if not isinstance(history, list):
+            history = []
+        history = [str(x) for x in history if isinstance(x, str)][-49:]
+        history.append(now.isoformat())
+        store.set_setting("boots", history)
+    except Exception:  # noqa: BLE001 - diagnostics must never block a request
+        pass
+
+
+def _boots_summary(store, now: datetime) -> dict:
+    """How often this service has started, and when it last did."""
+    try:
+        history = store.get_setting("boots", []) or []
+    except Exception:  # noqa: BLE001
+        history = []
+    stamps = []
+    for item in history if isinstance(history, list) else []:
+        parsed = None
+        try:
+            parsed = datetime.fromisoformat(str(item).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is None:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        stamps.append(parsed)
+    day_ago = now - timedelta(hours=24)
+    return {
+        "last_boot_at": _PROCESS["boot_at"] or (max(stamps).isoformat() if stamps else None),
+        "boots_24h": sum(1 for st in stamps if st >= day_ago),
+        "boots_total": len(stamps),
+    }
+
+
 def _health_report(store=None, now: datetime | None = None) -> dict:
     """The truth about this service, in a shape both a human and a monitor can read.
 
@@ -287,17 +342,24 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     age = _scan_age_minutes(state, now)
     interval = max(int(ENV.poll_interval_min or 5), 1)
-    stale_after = interval * 3
+    # Three intervals is the honest threshold, but a free instance legitimately loses
+    # a few minutes to a cold start: the request wakes the process, the scheduler waits
+    # ten seconds, then the first scan runs. A six-minute limit on a two-minute cadence
+    # therefore reported "stale" for an ordinary restart. Ten minutes keeps the alarm
+    # meaningful without crying wolf on every deploy.
+    stale_after = max(interval * 3, 10)
 
     if age is None:
         status = "never"
-        hint = ("Жодного скану ще не було. Перевір cron-job.org: розклад має викликати "
-                "POST /api/scan із Bearer-токеном.")
+        hint = ("Жодного скану ще не було. Перевір cron-job.org: завдання має викликати "
+                "GET /ping — це будить сервіс, і скан запускається сам. POST /api/scan "
+                "теж працює, але потребує Bearer-токена.")
     elif age > stale_after:
         status = "stale"
         hint = (f"Останній скан був {int(age)} хв тому (норма — кожні {interval} хв). "
-                "Сервіс живий, але розклад його не викликає: перевір, чи завдання в "
-                "cron-job.org увімкнене і не вимкнене після невдалих спроб.")
+                "Сервіс живий, але його ніхто не будить: перевір у cron-job.org, чи "
+                "завдання увімкнене, чи не вимкнене після невдалих спроб і чи воно "
+                "викликає GET /ping (а не POST /api/scan).")
     else:
         status = "ok"
         hint = ""
@@ -316,8 +378,33 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
         "last_error": state.get("last_error"),
         "pending_messages": pending_messages,
         "scheduler": scheduler.status(),
+        "boots": _boots_summary(store, now),
         "hint": hint,
     }
+
+
+def route_ping(environ, start_response):
+    """The cheapest possible liveness answer, for an external keep-alive.
+
+    A free Render instance sleeps after about fifteen minutes without inbound
+    requests, and only a real request wakes it. That request should be as small as
+    possible: this one reads no database, computes nothing and returns in a few
+    milliseconds once the process is up.
+
+    It exists because POST /api/scan was being used as the wake-up call, and that is a
+    full market fetch that can take seconds. A keep-alive service with a short timeout
+    reads a slow answer as a failure, disables the job after enough of them, and then
+    nothing wakes the instance at all - which is exactly how the bot went quiet. Waking
+    the process is all that is needed: the scheduler started by `_boot` runs the real
+    scan by itself ten seconds later.
+    """
+    body = b"ok"
+    start_response("200 OK", [
+        ("Content-Type", "text/plain; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+    ])
+    return [body]
 
 
 def route_health(environ, start_response):
@@ -568,6 +655,7 @@ def route_telegram(environ, start_response, secret: str) -> list:
 
 # --------------------------------------------------------------------------- dispatch
 GET_ROUTES = {
+    "/ping": route_ping,
     "/health": route_health,
     "/api/status": route_status,
     "/api/market": route_market,
@@ -579,7 +667,7 @@ GET_ROUTES = {
     "/api/selftest": route_selftest,
 }
 
-PUBLIC_ROUTES = {"/health"}
+PUBLIC_ROUTES = {"/health", "/ping"}
 
 
 def _boot(environ) -> None:
@@ -597,6 +685,7 @@ def _boot(environ) -> None:
     if not environ.get("SERVER_SOFTWARE"):
         return
     _REAL_SERVER["seen"] = True
+    _record_boot(_STORE)
     try:
         started = scheduler.start(_STORE)
         if started and not _SCHEDULER_NOTE["announced"]:

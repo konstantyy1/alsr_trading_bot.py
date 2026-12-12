@@ -211,9 +211,14 @@ def _required_messages(sig: dict) -> list[tuple[str, str]]:
         out.append((CARD_KEY.format(sid=sid), notify.format_signal(sig)))
 
     if sig.get("filled_at"):
-        # The stop the trade opened with, not one already moved: the message is about
-        # the moment the position appeared.
-        opened = {**sig, "trail_stop": sig.get("stop")}
+        # The message is about the moment the position appeared, so it is built from
+        # the trade as it was then: the original stop, no result yet, no resolution.
+        # A closed trade still carries SL_HIT and its r_result, and without this reset
+        # the recovered entry notice arrived headed "🛑 стоп · Результат: -1.00R" -
+        # the exit wearing the entry's clothes. Order matters too: _ensure_messages
+        # sends the entry before the exit, so the owner reads what happened, in order.
+        opened = {**sig, "status": "ACTIVE", "trail_stop": sig.get("stop"),
+                  "r_result": None, "resolution": None}
         out.append((FILL_KEY.format(sid=sid),
                     notify.format_update(opened, notify.fill_note(opened))))
 
