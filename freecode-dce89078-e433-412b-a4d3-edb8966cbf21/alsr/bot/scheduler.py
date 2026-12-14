@@ -91,6 +91,18 @@ def _one_scan(store) -> None:
     """
     import scan as scan_mod
 
+    # The daily proof-of-life goes out BEFORE the scan, so a broken market fetch
+    # cannot silence it: the whole point is to report that something is wrong.
+    try:
+        import daily as daily_mod
+
+        daily_mod.maybe_send(store)
+    except Exception as exc:  # noqa: BLE001 - a status message must never stop scanning
+        try:
+            store.log("warn", "status", f"Денний статус: {exc}")
+        except Exception:  # noqa: BLE001
+            pass
+
     try:
         if scan_mod.is_running():
             _STATE["skipped"] = _STATE.get("skipped", 0) + 1

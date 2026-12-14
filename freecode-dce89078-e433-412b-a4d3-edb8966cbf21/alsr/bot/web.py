@@ -31,6 +31,7 @@ from config import ENV, bind_chat, chat_id, telegram_ready
 from store import Store
 
 import api
+import daily
 import notify
 import scheduler
 from selftest import run_all
@@ -330,6 +331,40 @@ def _boots_summary(store, now: datetime) -> dict:
     }
 
 
+def _today_block(store, now: datetime) -> dict:
+    """Був день тихий чи бот мертвий — відповідь в одному місці.
+
+    14 грудня власник прожив день без жодного повідомлення і не міг зрозуміти, чи
+    на ринку не було сетапу, чи сервіс замовк. Тепер це видно без Telegram.
+    """
+    try:
+        info = daily.facts(store, now)
+    except Exception:  # noqa: BLE001 - health must answer even with a broken store
+        return {"signals": None, "trades": None, "cancelled": None,
+                "open": None, "waiting": None, "problems": []}
+    return {
+        "signals": info["today"]["issued"],
+        "trades": info["today"]["traded"],
+        "cancelled": info["today"]["cancelled"],
+        "open": len(info["active"]),
+        "waiting": len(info["waiting"]),
+        "problems": info["problems"],
+    }
+
+
+def _daily_status_block(store) -> dict:
+    """Коли пішов денний статус і коли наступний — щоб це не було загадкою."""
+    try:
+        last = store.get_setting(daily.SETTING, None)
+    except Exception:  # noqa: BLE001
+        last = None
+    return {
+        "enabled": bool(ENV.enable_daily_status),
+        "hour_warsaw": int(ENV.daily_status_hour),
+        "last_sent_at": last,
+    }
+
+
 def _health_report(store=None, now: datetime | None = None) -> dict:
     """The truth about this service, in a shape both a human and a monitor can read.
 
@@ -379,6 +414,8 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
         "pending_messages": pending_messages,
         "scheduler": scheduler.status(),
         "boots": _boots_summary(store, now),
+        "today": _today_block(store, now),
+        "daily_status": _daily_status_block(store),
         "hint": hint,
     }
 

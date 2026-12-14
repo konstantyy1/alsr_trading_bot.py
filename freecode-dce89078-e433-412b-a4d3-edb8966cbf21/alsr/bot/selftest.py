@@ -1915,6 +1915,218 @@ def test_health_counts_restarts() -> tuple[bool, str]:
         web._STORE, web._PROCESS = saved_store, saved_process
 
 
+def _daily_env(hour: int = 9):
+    """ENV з увімкненим денним статусом — тести не залежать від справжнього часу."""
+    import dataclasses
+    from config import ENV as _ENV
+
+    # poll_interval_min навмисно не підмінюється: обидва місця мають читати той
+    # самий ENV, інакше тест перевіряв би різницю, яку сам і створив.
+    return dataclasses.replace(_ENV, enable_daily_status=True, daily_status_hour=hour)
+
+
+def test_daily_status_arrives_once_a_day() -> tuple[bool, str]:
+    """Одне повідомлення на добу, не раніше свого часу, без повторів.
+
+    Це і є «будильник навпаки»: якщо повідомлення прийшло — система жива; якщо до
+    обіду не прийшло — щось зламалось. Два повідомлення на день зіпсували б це так
+    само, як і жодного.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=datetime.now(UTC).isoformat())
+    # A running install: the first-ever message has already been sent once.
+    store.set_setting(_daily.SETTING, datetime.now(UTC).isoformat())
+    calls: list[str] = []
+    saved = (_notify.send, _scan.telegram_ready, _daily.ENV)
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    _scan.telegram_ready = lambda s: True
+    _daily.ENV = _daily_env(9)
+    try:
+        early = _daily.maybe_send(store, datetime(2026, 12, 14, 8, 30, tzinfo=waw))
+        first = _daily.maybe_send(store, datetime(2026, 12, 14, 9, 30, tzinfo=waw))
+        again = _daily.maybe_send(store, datetime(2026, 12, 14, 14, 0, tzinfo=waw))
+        tomorrow = _daily.maybe_send(store, datetime(2026, 12, 15, 9, 5, tzinfo=waw))
+        ok = (early is False and first is True and again is False
+              and tomorrow is True and len(calls) == 2)
+        return ok, (f"до 9:00={early}, о 9:30={first}, повтор={again}, "
+                    f"наступний день={tomorrow}, надіслано={len(calls)}")
+    finally:
+        _notify.send, _scan.telegram_ready, _daily.ENV = saved
+
+
+def test_daily_status_sends_once_immediately_after_install() -> tuple[bool, str]:
+    """Перше повідомлення після заливки не чекає 9:00 — це доказ, що все працює.
+
+    Власник залив версію саме тому, що не знав, чи бот живий. Чекати до ранку з
+    першим «я живий» безглуздо; але й повторювати це щоразу не можна, тому право
+    на позачергове повідомлення дається рівно один раз — поки в базі немає
+    позначки про попереднє надсилання.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import notify as _notify
+    import scan as _scan
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=datetime.now(UTC).isoformat())
+    calls: list[str] = []
+    saved = (_notify.send, _scan.telegram_ready, _daily.ENV)
+    _notify.send = lambda tok, chat, text: (calls.append(text), (True, None))[1]
+    _scan.telegram_ready = lambda s: True
+    _daily.ENV = _daily_env(9)
+    try:
+        first = _daily.maybe_send(store, datetime(2026, 12, 15, 0, 30, tzinfo=waw))
+        later = _daily.maybe_send(store, datetime(2026, 12, 15, 3, 0, tzinfo=waw))
+        ok = first is True and later is False and len(calls) == 1
+        return ok, f"перше одразу={first}, через 2.5 год={later}, надіслано={len(calls)}"
+    finally:
+        _notify.send, _scan.telegram_ready, _daily.ENV = saved
+
+
+def test_daily_status_says_the_day_was_quiet() -> tuple[bool, str]:
+    """Тихий день має виглядати як «нуль сигналів», а не як «невідомо».
+
+    Саме цього не вистачало 14 грудня: власник не знав, чи не було сетапу, чи
+    сервіс замовк. Повідомлення мусить містити факти, які легко звірити: час
+    останнього скану, скільки сигналів видано, чи є відкриті угоди, версію.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import api
+    import daily as _daily
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    now = datetime(2026, 12, 14, 9, 32, tzinfo=waw)
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=now.astimezone(UTC).isoformat(), last_error=None)
+    saved = _daily.ENV
+    _daily.ENV = _daily_env(9)
+    try:
+        text = _daily.format_status(_daily.facts(store, now))
+        checks = {
+            "живий": "✅ Бот живий" in text,
+            "нуль сигналів": "Сигналів сьогодні: 0 із 3" in text,
+            "немає угод": "Відкритих угод немає" in text,
+            "черга": "черга 0" in text,
+            "версія": f"Версія {api.VERSION}" in text,
+            "без тривоги": "⚠️" not in text,
+        }
+        return all(checks.values()), ", ".join(f"{k}={'ок' if v else 'НІ'}" for k, v in checks.items())
+    finally:
+        _daily.ENV = saved
+
+
+def test_daily_status_reports_a_problem_in_the_same_message() -> tuple[bool, str]:
+    """Проблема їде в тому самому повідомленні, а не окремою тривогою.
+
+    Окрема тривога — це ще один тип повідомлення, який власник не просив. Один
+    рядок на добу, у якому або «все гаразд», або що саме не так.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=waw)
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=(now.astimezone(UTC) - timedelta(hours=3)).isoformat(),
+                    last_error="Yahoo не відповів")
+    store.outbox_add("fill:X", "signal_update", "text", "X", "timeout")
+    saved = _daily.ENV
+    _daily.ENV = _daily_env(9)
+    try:
+        text = _daily.format_status(_daily.facts(store, now))
+        checks = {
+            "тривога": "⚠️ Бот живий, але є проблема" in text,
+            "вік скану": "180 хв тому" in text,
+            "черга": "1 повідомлення" in text,
+            "причина": "Yahoo не відповів" in text,
+        }
+        return all(checks.values()), ", ".join(f"{k}={'ок' if v else 'НІ'}" for k, v in checks.items())
+    finally:
+        _daily.ENV = saved
+
+
+def test_daily_status_shows_an_open_trade() -> tuple[bool, str]:
+    """Якщо угода відкрита, це має бути видно в денному рядку.
+
+    Інакше «відкритих угод немає» було б неправдою, а власник саме на це слово
+    орієнтується, коли вирішує, чи йти до термінала.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    now = datetime(2026, 12, 14, 9, 40, tzinfo=waw)
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=now.astimezone(UTC).isoformat())
+    store.save_signal(_signal(
+        id="DAY-1", side="SELL", status="ACTIVE", created_at="2026-12-14T08:45:00+00:00",
+        updated_at="2026-12-14T09:00:00+00:00", filled_at="2026-12-14T09:00:00+00:00",
+        entry_low=1.1610, entry_high=1.1612, trigger=1.1611, stop=1.1625,
+        trail_stop=1.1625, tp1=1.1590, risk_pips=14.0))
+    saved = _daily.ENV
+    _daily.ENV = _daily_env(9)
+    try:
+        text = _daily.format_status(_daily.facts(store, now))
+        ok = ("У роботі: 🔴 SELL EUR/USD, вхід 1.16100" in text
+              and "Відкритих угод немає" not in text)
+        line = next((ln for ln in text.splitlines() if ln.startswith("У роботі")), "—")
+        return ok, line
+    finally:
+        _daily.ENV = saved
+
+
+def test_daily_status_and_health_agree_on_staleness() -> tuple[bool, str]:
+    """Два місця не мають права по-різному вирішувати, чи сервіс застарів.
+
+    Поріг живе і в /health, і в денному статусі (web імпортує scheduler, тож
+    звертатись до нього звідси не можна). Дубль безпечний лише поки обидва
+    дають однаковий вердикт — це і перевіряється.
+    """
+    import tempfile
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import store as _store
+    import web
+
+    from config import ENV as _ENV
+
+    waw = ZoneInfo("Europe/Warsaw")
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=waw)
+    threshold = max(int(_ENV.poll_interval_min or 5) * 3, 10)
+    saved = _daily.ENV
+    _daily.ENV = _daily_env(9)
+    try:
+        out = []
+        for age in (threshold - 5, threshold + 5):
+            store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+            store.set_state(last_ok_at=(now.astimezone(UTC) - timedelta(minutes=age)).isoformat())
+            quiet = not _daily.facts(store, now)["problems"]
+            healthy = web._health_report(store, now.astimezone(UTC))["status"] == "ok"
+            out.append((age, quiet, healthy))
+        ok = all(quiet == healthy for _, quiet, healthy in out)
+        return ok, " · ".join(f"{age} хв: статус={'тихо' if q else 'тривога'}, "
+                              f"/health={'ок' if h else 'stale'}" for age, q, h in out)
+    finally:
+        _daily.ENV = saved
+
+
 def test_status_reports_scan_age_and_manual_scan_exists() -> tuple[bool, str]:
     """The owner must be able to notice silence and to break it from Telegram.
 
@@ -2897,6 +3109,12 @@ TESTS = [
     ("Health admits a stale scheduler", test_health_admits_a_stale_scheduler),
     ("Ping is public and store-free", test_ping_is_public_and_never_touches_the_store),
     ("Health counts restarts", test_health_counts_restarts),
+    ("Daily status arrives once a day", test_daily_status_arrives_once_a_day),
+    ("Daily status greets right after install", test_daily_status_sends_once_immediately_after_install),
+    ("Daily status says the day was quiet", test_daily_status_says_the_day_was_quiet),
+    ("Daily status reports a problem", test_daily_status_reports_a_problem_in_the_same_message),
+    ("Daily status shows an open trade", test_daily_status_shows_an_open_trade),
+    ("Daily status agrees with /health", test_daily_status_and_health_agree_on_staleness),
     ("Status shows scan age, /scan exists", test_status_reports_scan_age_and_manual_scan_exists),
     ("Internal scheduler runs without cron", test_internal_scheduler_runs_without_an_external_cron),
     ("Catch-up only on a real gap", test_catch_up_only_when_the_gap_is_real),

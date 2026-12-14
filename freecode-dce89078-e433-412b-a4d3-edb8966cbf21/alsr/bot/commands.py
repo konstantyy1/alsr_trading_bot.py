@@ -71,6 +71,22 @@ def _scan_health_line(store: Store) -> str:
     return f"Сканування: останній скан {age} хв тому"
 
 
+def _daily_status_line(store: Store) -> str:
+    """Коли прийде наступний доказ життя — щоб це не було загадкою."""
+    if not ENV.enable_daily_status:
+        return "Щоденний статус: вимкнено"
+    try:
+        import daily as _daily
+
+        last = store.get_setting(_daily.SETTING, None)
+    except Exception:  # noqa: BLE001
+        last = None
+    when = f"о {ENV.daily_status_hour:02d}:00 за Варшавою"
+    if not last:
+        return f"Щоденний статус: {when}"
+    return f"Щоденний статус: {when} · останній {_fmt_iso(last)}"
+
+
 def handle_command(store: Store, text: str) -> str:
     cmd = (text or "").strip().split()[0].lower().split("@")[0] if text.strip() else ""
     now = utcnow()
@@ -108,6 +124,7 @@ def handle_command(store: Store, text: str) -> str:
             f"Поріг score: {ENV.risk.min_score_ready:g}",
             f"Скан: кожні ~{ENV.poll_interval_min} хв",
             f"Звіти в Telegram: {'увімкнено' if ENV.enable_briefings else 'вимкнено (тільки угоди)'}",
+            _daily_status_line(store),
         ]
         # A message that could not be delivered is a real problem the owner has to see.
         # Without this line a trade could fill, run and close with the owner receiving

@@ -134,6 +134,16 @@ class Env:
     # The formatters are kept and the switch is one variable, so the reports can
     # come back without a code change if the owner ever wants them.
     enable_briefings: bool = os.environ.get("ENABLE_BRIEFINGS", "false").lower() == "true"
+
+    # ONE proof-of-life message a day. The rule above still holds for everything else:
+    # no briefings, no hourly colour, no session notes. This is the single deliberate
+    # exception, asked for on 2026-12-14 after a silent Monday: with no message at all
+    # he could not tell "no setup" from "the bot died". One short line a day makes
+    # silence meaningful - if it does not arrive, something is wrong, and the message
+    # itself says what. Sent on the first scan after this hour, Warsaw time, once per
+    # day; if the instance was asleep it arrives late instead of not at all.
+    enable_daily_status: bool = os.environ.get("ENABLE_DAILY_STATUS", "true").lower() == "true"
+    daily_status_hour: int = _i("DAILY_STATUS_HOUR", 9)
     risk: Risk = field(default_factory=Risk)
     data: DataCfg = field(default_factory=DataCfg)
 
