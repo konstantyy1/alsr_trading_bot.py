@@ -1988,8 +1988,15 @@ def test_daily_status_sends_once_immediately_after_install() -> tuple[bool, str]
     try:
         first = _daily.maybe_send(store, datetime(2026, 12, 15, 0, 30, tzinfo=waw))
         later = _daily.maybe_send(store, datetime(2026, 12, 15, 3, 0, tzinfo=waw))
-        ok = first is True and later is False and len(calls) == 1
-        return ok, f"перше одразу={first}, через 2.5 год={later}, надіслано={len(calls)}"
+        # The nightly greeting must NOT consume the morning slot: the owner still
+        # needs his regular status at 09:00 the same day, otherwise he waits and
+        # hears nothing, which is the exact confusion this feature exists to end.
+        morning = _daily.maybe_send(store, datetime(2026, 12, 15, 9, 5, tzinfo=waw))
+        evening = _daily.maybe_send(store, datetime(2026, 12, 15, 20, 0, tzinfo=waw))
+        ok = (first is True and later is False and morning is True
+              and evening is False and len(calls) == 2)
+        return ok, (f"вночі={first}, о 3:00={later}, о 9:05={morning}, "
+                    f"о 20:00={evening}, надіслано={len(calls)}")
     finally:
         _notify.send, _scan.telegram_ready, _daily.ENV = saved
 

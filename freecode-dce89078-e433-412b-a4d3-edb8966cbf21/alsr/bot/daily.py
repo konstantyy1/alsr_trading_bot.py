@@ -46,8 +46,16 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
     return f"{n} {many}"
 
 
-def key_for(local_day: str) -> str:
-    return f"status:{local_day}"
+def key_for(local_day: str, phase: str = "main") -> str:
+    """Ключ одного повідомлення. Фаза дня входить у ключ навмисно.
+
+    Перше повідомлення після заливки йде одразу, навіть якщо зараз ніч. Живий
+    випадок: 2.8.12 залили о 00:28 за Варшавою, привітання пішло і зайняло слот
+    15 грудня — а тоді ранкового статусу 15-го вже не було б, і власник знову
+    дивився б у тишу до 16-го. Тому «привітання до години» і «звичайний статус
+    після години» — різні слоти: нічне привітання не з'їдає ранкове.
+    """
+    return f"status:{local_day}:{phase}"
 
 
 def _stale_after_min() -> int:
@@ -228,9 +236,13 @@ def maybe_send(store, now: datetime | None = None, *, force: bool = False) -> bo
         first_ever = store.get_setting(SETTING, None) is None
     except Exception:  # noqa: BLE001
         first_ever = False
-    if not force and not first_ever and local.hour < max(int(ENV.daily_status_hour), 0):
+    hour = max(int(ENV.daily_status_hour), 0)
+    early = local.hour < hour
+    # Before its hour there is exactly one allowed message: the very first one, as
+    # proof the new version works. Every later day waits for the morning.
+    if not force and early and not first_ever:
         return False
-    key = key_for(local.strftime("%Y-%m-%d"))
+    key = key_for(local.strftime("%Y-%m-%d"), "early" if early else "main")
     try:
         if store.message_exists(key) or store.outbox_exists(key):
             return False
