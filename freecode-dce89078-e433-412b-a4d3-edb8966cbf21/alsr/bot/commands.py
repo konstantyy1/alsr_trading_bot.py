@@ -24,6 +24,7 @@ HELP_TEXT = "\n".join([
     "/setups — відкриті сценарії",
     "/took [ціна] — я зайшов вручну, веди цю угоду",
     "/closed [ціна] — я закрив вручну, запиши мій реальний вихід",
+    "/fix [ціна] — виправити ціну виходу останньої закритої угоди",
     "/stats — статистика і відсоток виграшів",
     "/history — останні сигнали",
     "/why — чому останнє рішення таке",
@@ -243,6 +244,9 @@ def handle_command(store: Store, text: str) -> str:
     if cmd in ("/closed", "/close"):
         return _cmd_closed(store, text, now)
 
+    if cmd == "/fix":
+        return _cmd_fix(store, text, now)
+
     if cmd == "/history":
         recent = store.list_signals(limit=12)
         if not recent:
@@ -454,6 +458,7 @@ def _cmd_closed(store: Store, text: str, now) -> str:
     updated["manual_exit_at"] = now.isoformat()
     updated["updated_at"] = now.isoformat()
     store.save_signal(updated)
+    _claim_close_message(store, sig["id"], "MANUAL_EXIT")
     store.log("info", "manual", f"{sig['id']} закрито вручну на {price:.5f} → {updated['r_result']:+.2f}R")
 
     pips = (price - entry) / 0.0001 * (1 if sig["side"] == "BUY" else -1)
@@ -480,3 +485,84 @@ def _fmt_iso(value) -> str:
         return warsaw_str(dt)
     except (ValueError, TypeError):
         return str(value)
+
+
+def _claim_close_message(store: Store, signal_id: str, status: str) -> None:
+    """Mark the close notice as delivered when the reply already carried it.
+
+    The manual commands answer the owner directly in Telegram, not through the
+    scanner. Without this the delivery guard sees a closed trade whose
+    `update:{id}:{status}` key was never claimed and sends the same close again.
+    """
+    try:
+        store.claim_message(f"update:{signal_id}:{status}", "signal_update", signal_id)
+    except Exception:  # noqa: BLE001 - an already claimed key is fine; never block the reply
+        pass
+
+
+def _cmd_fix(store: Store, text: str, now) -> str:
+    """Correct the exit price of the most recently closed trade.
+
+    The bot books what it can see, and sometimes the owner's real exit differs:
+    on 2026-12-15 the news warning told him to move the stop to break-even, he did,
+    the spike took that stop, and the old engine - which did not know about the
+    news move - booked the trade as a full -1R stop. This command writes the real
+    price, recomputes R through net_r() and keeps the old result under
+    `bot_resolution` / `bot_r_result` so nothing is hidden.
+    """
+    parts = (text or "").strip().split()
+    price: float | None = None
+    if len(parts) > 1:
+        try:
+            price = float(parts[1].replace(",", "."))
+        except ValueError:
+            price = None
+    if price is None:
+        return ("Вкажи ціну виходу. Приклад: <code>/fix 1.09580</code>\n"
+                "Це має бути реальна ціна, за якою угоду закрито.")
+
+    closed = [s for s in store.list_signals(limit=30)
+              if s.get("status") in ("SL_HIT", "EXPIRED", "MANUAL_EXIT", "UNDETERMINED")
+              and s.get("resolved_at")]
+    if not closed:
+        return "Завершених угод ще немає — виправляти нічого."
+
+    sig = sorted(closed, key=lambda s: s.get("resolved_at") or "")[-1]
+    resolved = notify._dt(sig.get("resolved_at"))
+    if resolved is not None and (now - resolved) > timedelta(days=7):
+        return "Остання закрита угода давніша за 7 днів — виправлення вже не приймаю."
+
+    from lifecycle import net_r
+
+    entry = float(sig.get("fill_price") or sig.get("entry_price")
+                  or (float(sig["entry_high"]) if sig["side"] == "BUY" else float(sig["entry_low"])))
+    price = round(price, 5)
+    was = sig.get("r_result")
+    updated = dict(sig)
+    updated.setdefault("bot_resolution", sig.get("resolution"))
+    updated.setdefault("bot_r_result", was)
+    updated["status"] = "MANUAL_EXIT"
+    updated["resolution"] = {
+        "status": "MANUAL_EXIT", "price": price, "ts": int(now.timestamp()),
+        "note": f"Виправлено вручну: вихід на {price:.5f} (було {was if was is not None else '—'}).",
+        "exit_kind": "MANUAL",
+    }
+    updated["r_result"] = net_r(sig, price)
+    updated["manual_exit_price"] = price
+    updated["manual_exit_at"] = now.isoformat()
+    updated["updated_at"] = now.isoformat()
+    store.save_signal(updated)
+    _claim_close_message(store, sig["id"], "MANUAL_EXIT")
+    store.log("info", "manual",
+              f"{sig['id']} виправлено: {was} → {updated['r_result']:+.2f}R на {price:.5f}")
+
+    pips = (price - entry) / 0.0001 * (1 if sig["side"] == "BUY" else -1)
+    lines = [
+        "<b>✅ Виправлення записано</b>",
+        f"{sig['side']} · вхід <b>{entry:.5f}</b> → вихід <b>{price:.5f}</b> ({pips:+.1f} pips)",
+        f"Результат: <b>{updated['r_result']:+.2f}R</b>",
+    ]
+    if was is not None and abs(float(was) - updated["r_result"]) > 0.005:
+        lines.append(f"<i>Було {float(was):+.2f}R — журнал тепер показує твою ціну.</i>")
+    lines += ["", f"<i><code>{notify._esc(sig['id'])}</code></i>"]
+    return "\n".join(lines)

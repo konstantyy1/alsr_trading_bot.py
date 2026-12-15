@@ -142,15 +142,36 @@ class NewsRisk:
 
 
 HIGH_IMPACT_WORDS = (
-    "cpi", "consumer price", "pce", "payroll", "employment situation", "unemployment",
-    "gdp", "interest rate", "rate decision", "fomc", "monetary policy decision",
-    "pmi", "retail sales", "ecb governing council",
+    "cpi", "consumer price", "ppi", "producer price", "pce", "payroll",
+    "employment situation", "unemployment", "gdp", "interest rate", "rate decision",
+    "fomc", "monetary policy decision", "monetary policy statement",
+    "main refinancing", "deposit facility rate", "ecb governing council",
+    "pmi", "retail sales",
 )
 
 
 def is_high_impact(title: str) -> bool:
     low = title.lower()
     return any(w in low for w in HIGH_IMPACT_WORDS)
+
+
+def is_high_impact_event(event: dict) -> bool:
+    """The calendar's own red flag wins; the word list is only a fallback.
+
+    The weekly feed marks every release with impact low/medium/high — that is where
+    the owner's "red news" comes from. The gate used to ignore it and look only at
+    the title, so a red release whose wording was not on the list passed as clear:
+    on 2026-12-15 "PPI m/m" and "Core PPI m/m" (USD, high) were invisible, and the
+    ECB "Main Refinancing Rate" / "Monetary Policy Statement" on 2026-12-17 too.
+    A missing word in a list must never turn a red release into "no news".
+    """
+    impact = str(event.get("impact") or "").lower()
+    if impact:
+        # The feed marks low-impact Fed speeches "low" even though their title says
+        # "FOMC Member ... Speaks". Trusting the keyword over the flag would block
+        # entries for hours around every speaker; only red really means red.
+        return impact == "high"
+    return is_high_impact(str(event.get("title") or ""))
 
 
 def news_risk(events: list[dict], now: datetime, before_min: int, after_min: int, feed_ok: bool = True) -> NewsRisk:
@@ -166,7 +187,7 @@ def news_risk(events: list[dict], now: datetime, before_min: int, after_min: int
             "Календар новин недоступний, тому новинний ризик невідомий. Нові входи заборонені, доки фід не відновиться.",
         )
 
-    relevant = [e for e in events if e.get("currency") in ("EUR", "USD") and is_high_impact(e.get("title", ""))]
+    relevant = [e for e in events if e.get("currency") in ("EUR", "USD") and is_high_impact_event(e)]
     relevant.sort(key=lambda e: e["time_utc"])
     future = [e for e in relevant if e["time_utc"] >= now]
     recent = [e for e in relevant if e["time_utc"] < now and (now - e["time_utc"]).total_seconds() <= after_min * 60]

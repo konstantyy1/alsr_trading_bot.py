@@ -268,6 +268,15 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
     be_level = entry + direction * be_at_r * risk if be_at_r > 0 else None
 
     state = signal["status"]
+    # When the news warning told the owner to move the stop to break-even, that stop
+    # is part of the trade now. Without this the engine kept the original stop in its
+    # replay: the owner's break-even exit came back as a full -1R "stop" message.
+    news_be_ts = None
+    if signal.get("news_be_at"):
+        try:
+            news_be_ts = _parse(signal["news_be_at"]).timestamp()
+        except Exception:  # noqa: BLE001 - malformed extra must not break the replay
+            news_be_ts = None
     best_r = 0.0
     # The moment the entry fills must be reported. Without this the signal sat at
     # "READY" for its whole life: scan.py only saves when an event or a moved stop
@@ -346,6 +355,12 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
                 "note": f"Вхід виконано на {fill:.5f} — угода відкрита.",
                 "exit_kind": None, "r_at_exit": 0.0,
             }
+
+        # A stop moved to break-even ahead of a release is effective from that
+        # moment: any bar that closes after the warning (or the one in progress when
+        # it was sent) uses the entry as the stop, so the exit is booked as BE 0R.
+        if state == "ACTIVE" and news_be_ts is not None and (c.t + 300) >= news_be_ts:
+            stop = max(stop, entry) if is_buy else min(stop, entry)
 
         # Time limit is checked before the stop on the same bar, so a trade that has
         # run out of time is closed at the bar it expired on instead of being carried

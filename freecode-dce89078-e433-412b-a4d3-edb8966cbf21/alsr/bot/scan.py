@@ -393,12 +393,95 @@ def _never_filled(s: dict) -> bool:
 
     Recognises both the current `exit_kind: NO_ENTRY` and the older wording that
     predates it, because signals stored by 2.7.0 and earlier carry only the sentence.
+    A setup cancelled ahead of red news (`exit_kind: NEWS`) never filled either and
+    must not spend one of the day's three trade slots.
     """
     res = s.get("resolution") or {}
     if s.get("status") != "CANCELLED":
         return False
-    return (str(res.get("exit_kind")) == "NO_ENTRY"
+    return (str(res.get("exit_kind")) in ("NO_ENTRY", "NEWS")
             or "Вхід не активовано" in str(res.get("note") or ""))
+
+
+def _news_breakeven(store: Store, sig: dict, now: datetime) -> dict:
+    """Record that the stop now sits at the entry because of an upcoming release.
+
+    Returns the updated signal. Idempotent: a signal already carrying `news_be_at`
+    is returned unchanged, so the replay and the message key stay stable.
+    """
+    if sig.get("news_be_at"):
+        return sig
+    updated = {**sig, "news_be_at": now.isoformat(),
+               "trail_stop": round(entry_price_of(sig), 5),
+               "updated_at": now.isoformat()}
+    store.save_signal(updated)
+    return updated
+
+
+def _news_close(store: Store, sig: dict, price: float, ahead: dict, now: datetime) -> dict:
+    """Book the exit the bot just instructed before a top-tier release.
+
+    The bot is analytics-only: the owner executes by hand. When it says "close
+    before the release", the journal has to follow that instruction at the market
+    price seen now; otherwise a minute later it would report a stop on a trade the
+    owner had already closed, or keep a position the plan no longer holds.
+    """
+    px = round(float(price), 5)
+    note = (f"Закрито перед релізом «{ahead['title']}» ({ahead['currency']}) — "
+            f"правило новин вимагає вийти заздалегідь. Вихід записано за ринковою "
+            f"ціною {px:.5f}. Якщо твоя ціна інша — /fix <ціна>.")
+    event = {"status": "MANUAL_EXIT", "price": px,
+             "ts": int(now.timestamp()), "note": note,
+             "exit_kind": "NEWS_CLOSE"}
+    updated = apply(sig, event, now)
+    updated["news_closed_at"] = now.isoformat()
+    store.save_signal(updated)
+    return updated
+
+
+def _cancel_ready_for_news(store: Store, risk, now: datetime, result: ScanResult,
+                           send: bool) -> None:
+    """Withdraw a limit order still waiting when the news gate closes.
+
+    New entries are blocked around red news, but a READY setup created before the
+    blackout could still fill during the release. The card already promises
+    "high-impact новина до входу" cancels the scenario; this is the code that
+    actually keeps that promise. The signal never became a trade, so it is saved as
+    CANCELLED with exit_kind NEWS and does not consume a daily trade slot.
+    """
+    if risk.level not in ("BLOCKED", "UNKNOWN"):
+        return
+    try:
+        ready = store.list_signals(statuses=["READY"], limit=10)
+    except Exception as exc:  # noqa: BLE001
+        store.log("warn", "news", f"Не вдалось перевірити READY перед новинами: {exc}")
+        return
+    if not ready:
+        return
+    note = f"Скасовано до входу: {risk.reason}"
+    for sig in ready:
+        event = {
+            "status": "CANCELLED",
+            "price": sig["trigger"],
+            "ts": int(now.timestamp()),
+            "note": note,
+            "exit_kind": "NEWS",
+        }
+        updated = apply(sig, event, now)
+        store.save_signal(updated)
+        result.updates.append(sig["id"])
+        result.details.append(f"Скасовано до входу {sig['id']}: {risk.reason}")
+        if send and telegram_ready(store):
+            outcome, err = _send_once(
+                store,
+                f"update:{sig['id']}:CANCELLED",
+                "signal_update",
+                notify.format_update(updated, note),
+                sig["id"],
+                at=now,
+            )
+            _tally(result, outcome, err)
+        store.log("info", "lifecycle", f"{sig['id']} → CANCELLED (news: {risk.reason})")
 
 
 def run_scan(store: Store, *, send: bool = True) -> ScanResult:
@@ -554,6 +637,11 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             if not usable:
                 store.log("warn", "news", "Календар недоступний — нові входи заблоковано до відновлення фіду.")
 
+            # 2a) A pending limit order must not stay in the market through the
+            # blackout: the new-entry gate cannot stop a READY signal created before
+            # it opened, but the scenario itself is cancelled before the release.
+            _cancel_ready_for_news(store, risk, now, result, send)
+
             # 2b) A release due while a position is still open.
             #
             # New entries are already blocked around high-impact events, but an open
@@ -564,10 +652,8 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             #
             # Deduplicated per trade, release and action, so the same release produces
             # at most one "move to break-even" and one "close" notice.
-            if send and telegram_ready(store):
-                open_now_news = store.list_signals(statuses=list(OPEN_STATUSES), limit=10)
-            else:
-                open_now_news = []
+            open_now_news = store.list_signals(statuses=list(OPEN_STATUSES), limit=10)
+            can_send_news = bool(send and telegram_ready(store))
             if open_now_news:
                 for sig in open_now_news:
                     if sig.get("status") not in ("READY", "ACTIVE", "TP1_HIT", "TP2_HIT"):
@@ -579,7 +665,7 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                     try:
                         ahead = notify.news_ahead_for_trade(
                             sig, stored_events, now,
-                            ENV.data.news_blackout_before_min,
+                            ENV.data.news_close_before_min,
                             ENV.data.news_blackout_after_min,
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -587,13 +673,69 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                         continue
                     if not ahead or ahead["action"] == "none":
                         continue
-                    key = (f"newsahead:{sig['id']}:"
-                           f"{int(ahead['at'].timestamp())}:{ahead['action']}")
+                    sid = sig.get("id")
+                    action = ahead["action"]
+
+                    # The instruction has to change the recorded trade, not only the
+                    # text in Telegram. Otherwise the bot says "move the stop to
+                    # break-even", the owner does it, the market touches entry - and
+                    # the bot later books that as a full -1R "stop". Seen live on
+                    # 2026-12-15 after the PPI warning.
+                    if action == "breakeven" and sig.get("status") == "ACTIVE":
+                        if sig.get("news_be_at"):
+                            continue
+                        updated = _news_breakeven(store, sig, now)
+                        be_price = updated["trail_stop"]
+                        result.updates.append(sid)
+                        if can_send_news:
+                            # Same key the regular break-even message uses, so the
+                            # stop-move guard cannot send a second copy of it.
+                            key = TRAIL_KEY.format(sid=sid, stop=be_price)
+                            outcome, err = _send_once(
+                                store, key, "signal_update",
+                                notify.format_update(
+                                    updated, notify.news_ahead_note(updated, ahead),
+                                    label="⚠️ новини"),
+                                sid, at=now,
+                            )
+                            _tally(result, outcome, err)
+                        store.log("info", "news",
+                                  f"{sid}: стоп переведено в беззбиток перед «{ahead['title']}»")
+                        continue
+
+                    if action == "close" and sig.get("status") == "ACTIVE":
+                        if sig.get("news_closed_at"):
+                            continue
+                        px = None
+                        try:
+                            if snap.quote is not None:
+                                px = round(float(snap.quote.mid), 5)
+                        except Exception:  # noqa: BLE001
+                            px = None
+                        if px is not None:
+                            updated = _news_close(store, sig, px, ahead, now)
+                            note = updated["resolution"]["note"]
+                            result.updates.append(sid)
+                            if can_send_news:
+                                key = CLOSE_KEY.format(sid=sid, status="MANUAL_EXIT")
+                                outcome, err = _send_once(
+                                    store, key, "signal_update",
+                                    notify.format_update(updated, note), sid, at=now,
+                                )
+                                _tally(result, outcome, err)
+                            store.log("info", "news",
+                                      f"{sid}: закрито перед «{ahead['title']}» на {px:.5f}")
+                            continue
+
+                    if not can_send_news:
+                        continue
+                    key = (f"newsahead:{sid}:"
+                           f"{int(ahead['at'].timestamp())}:{action}")
                     outcome, err = _send_once(
                         store, key, "signal_update",
                         notify.format_update(sig, notify.news_ahead_note(sig, ahead),
                                              label="⚠️ новини"),
-                        sig.get("id"),
+                        sid,
                     )
                     _tally(result, outcome, err)
 

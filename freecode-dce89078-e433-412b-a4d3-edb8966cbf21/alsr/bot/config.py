@@ -101,8 +101,15 @@ class DataCfg:
     max_cross_deviation_pips: float = _f("MAX_CROSS_DEVIATION_PIPS", 12.0)
     max_spread_pips: float = _f("MAX_SPREAD_PIPS", 2.4)
     assumed_spread_pips: float = _f("ASSUMED_SPREAD_PIPS", 1.2)
-    news_blackout_before_min: int = _i("NEWS_BLACKOUT_BEFORE_MIN", 20)
+    # An hour before a red release, not 20 minutes: a setup issued 40 minutes early
+    # could already be filled and stopped out by the spike before the old window
+    # even opened. The owner asked for this after the 2026-12-15 PPI signal.
+    news_blackout_before_min: int = _i("NEWS_BLACKOUT_BEFORE_MIN", 60)
     news_blackout_after_min: int = _i("NEWS_BLACKOUT_AFTER_MIN", 15)
+    # How early an already-open trade is told to close before a top-tier release.
+    # Kept separate from the 60-minute entry blackout: blocking a new entry is cheap,
+    # but closing a running position an hour ahead would give up too much of the move.
+    news_close_before_min: int = _i("NEWS_CLOSE_BEFORE_MIN", 20)
     atr_spike_multiple: float = _f("ATR_SPIKE_MULTIPLE", 3.2)
     max_atr_m15_pips: float = _f("MAX_ATR_M15_PIPS", 45.0)
     min_risk_pips: float = _f("MIN_RISK_PIPS", 5.0)

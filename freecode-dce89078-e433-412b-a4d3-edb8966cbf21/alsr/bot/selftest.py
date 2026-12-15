@@ -3066,6 +3066,154 @@ def test_stale_webhook_is_repaired() -> tuple[bool, str]:
         web.notify.webhook_info, web.notify.set_webhook = original_info, original_set
 
 
+def test_red_calendar_news_blocks_even_without_keyword() -> tuple[bool, str]:
+    """The feed's own high-impact flag is the source of truth for "red news".
+
+    Live defect on 2026-12-15: Core PPI / PPI at 13:30 UTC were marked High by the
+    calendar, but the gate only looked for words in the title and PPI was not on
+    the list. The ECB Main Refinancing Rate and Monetary Policy Statement had the
+    same hole. A 60-minute default window must block an entry 45 minutes before one.
+    """
+    now = datetime(2026, 12, 15, 12, 45, tzinfo=UTC)
+    ppi = _ev("Core PPI m/m", now + timedelta(minutes=45), "USD", "high")
+    ecb = _ev("Main Refinancing Rate", now + timedelta(minutes=120), "EUR", "high")
+    unknown_red = _ev("Some New Release", now + timedelta(minutes=10), "USD", "high")
+    low = _ev("Fed speaker", now + timedelta(minutes=5), "USD", "low")
+    before = ENV.data.news_blackout_before_min
+    r1 = news_risk([ppi], now, before, 15)
+    r2 = news_risk([unknown_red], now, before, 15)
+    r3 = news_risk([ecb], now, before, 15)
+    r4 = news_risk([low], now, before, 15)
+    sig = _signal(created_at=now.isoformat(), updated_at=now.isoformat(), max_hold_min=240)
+    ahead = notify.news_ahead_for_trade(sig, [ppi], now, before, 15)
+    ok = (before >= 60 and r1.level == "BLOCKED" and r2.level == "BLOCKED"
+          and r3.level == "ELEVATED" and r4.level == "NONE"
+          and notify.is_top_tier("Core PPI m/m")
+          and notify.is_top_tier("Main Refinancing Rate")
+          and bool(ahead) and ahead["action"] == "close")
+    return ok, f"вікно {before} хв, PPI={r1.level}, невідомий red={r2.level}, ECB={r3.level}, low={r4.level}"
+
+
+def test_pending_order_is_cancelled_before_red_news() -> tuple[bool, str]:
+    """A READY limit order must not stay in the market through the news blackout."""
+    import tempfile
+
+    import scan as scan_mod
+    from markettime import NewsRisk
+    from store import Store
+
+    now = datetime(2026, 12, 15, 12, 45, tzinfo=UTC)
+    path = os.path.join(tempfile.mkdtemp(), "news_cancel.db")
+    store = Store("", sqlite_path=path)
+    sig = _signal(id="TEST-PPI", created_at=now.isoformat(), updated_at=now.isoformat())
+    store.save_signal(sig)
+    result = scan_mod.ScanResult(at=now)
+    risk = NewsRisk("BLOCKED", "За 45 хв до релізу «Core PPI m/m» — нові входи заборонені.")
+    scan_mod._cancel_ready_for_news(store, risk, now, result, send=False)
+    after = store.list_signals(limit=5)[0]
+    res = after.get("resolution") or {}
+    counted = scan_mod._today_signals(store, now)
+    ok = (
+        after["status"] == "CANCELLED"
+        and res.get("exit_kind") == "NEWS"
+        and after.get("r_result") == 0.0
+        and scan_mod._never_filled(after)
+        and len(counted) == 0
+    )
+    return ok, f"статус {after['status']}, exit_kind {res.get('exit_kind')}, у ліміт {len(counted)}"
+
+
+def test_news_breakeven_instruction_is_booked_as_be() -> tuple[bool, str]:
+    """A stop moved to break-even on news warning must exit as 0R, not -1R.
+
+    Live case 2026-12-15: the bot warned about PPI, told the owner to move the stop
+    to break-even, the release spike took that stop, and the engine - which ignored
+    the news move - sent "стоп -1.00R" for a trade that actually closed at 0.00R.
+    """
+    import tempfile
+
+    import scan as scan_mod
+    from lifecycle import apply, evaluate_signal
+    from store import Store
+
+    path = os.path.join(tempfile.mkdtemp(), "news_be.db")
+    store = Store("", sqlite_path=path)
+    filled = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    sig = _signal(id="TEST-NBE", status="ACTIVE", filled_at=filled.isoformat(),
+                  fill_price=1.1005, trail_stop=1.0985,
+                  created_at=filled.isoformat(), updated_at=filled.isoformat())
+    store.save_signal(sig)
+    bars = [
+        _c(T0, 1.1000, 1.1009, 1.0997, 1.1002),
+        _c(T0 + 300, 1.1002, 1.1007, 1.0975, 1.0980),
+    ]
+    plain = evaluate_signal(sig, bars)["event"]
+    updated = scan_mod._news_breakeven(store, sig, datetime(2026, 11, 23, 10, 6, tzinfo=UTC))
+    event = evaluate_signal(updated, bars)["event"]
+    booked = apply(updated, event, filled) if event else {}
+    ok = (
+        updated.get("news_be_at") is not None
+        and updated.get("trail_stop") == 1.1005
+        and plain is not None and plain["exit_kind"] == "SL"
+        and event is not None and event["status"] == "SL_HIT" and event["exit_kind"] == "BE"
+        and booked.get("r_result") == 0.0
+    )
+    return ok, (f"без новини {plain['exit_kind'] if plain else None}, "
+                f"з новиною {event['exit_kind'] if event else None} → {booked.get('r_result')}R")
+
+
+def test_news_close_instruction_closes_the_journal() -> tuple[bool, str]:
+    """When the bot says "close before the release", the trade must not later
+    report a stop as if it were still open."""
+    import tempfile
+
+    import scan as scan_mod
+    from store import Store
+
+    path = os.path.join(tempfile.mkdtemp(), "news_close.db")
+    store = Store("", sqlite_path=path)
+    now = datetime(2026, 12, 15, 12, 45, tzinfo=UTC)
+    sig = _signal(id="TEST-NCL", status="ACTIVE", created_at=now.isoformat(),
+                  updated_at=now.isoformat(), fill_price=1.1005, trail_stop=1.0985)
+    store.save_signal(sig)
+    updated = scan_mod._news_close(store, sig, 1.1010, {"title": "CPI m/m", "currency": "USD"}, now)
+    text = notify.format_update(updated, updated["resolution"]["note"])
+    stored = store.list_signals(limit=5)[0]
+    ok = (
+        stored["status"] == "MANUAL_EXIT"
+        and (stored.get("resolution") or {}).get("exit_kind") == "NEWS_CLOSE"
+        and stored.get("r_result") == 0.19
+        and "закрито вручну" in text.lower()
+        and "🛑" not in text
+    )
+    return ok, f"статус {stored['status']}, R={stored.get('r_result')}, exit_kind NEWS_CLOSE"
+
+
+def test_fix_corrects_the_last_closed_trade() -> tuple[bool, str]:
+    """The journal can be corrected when the real exit differs from the bot's."""
+    import tempfile
+
+    from commands import handle_command
+    from store import Store
+
+    path = os.path.join(tempfile.mkdtemp(), "fix.db")
+    store = Store("", sqlite_path=path)
+    now = datetime.now(UTC)
+    sig = _signal(id="TEST-FIX", status="SL_HIT", fill_price=1.1005, trail_stop=1.0985,
+                  r_result=-1.0, created_at=(now - timedelta(hours=2)).isoformat(),
+                  resolved_at=(now - timedelta(hours=1)).isoformat())
+    store.save_signal(sig)
+    reply = handle_command(store, "/fix 1.1005")
+    stored = store.list_signals(limit=5)[0]
+    ok = (
+        stored["status"] == "MANUAL_EXIT"
+        and stored.get("r_result") == 0.0
+        and stored.get("bot_r_result") == -1.0
+        and "Виправлення записано" in reply
+    )
+    return ok, f"R {stored.get('r_result')} (було {stored.get('bot_r_result')}), /fix у довідці"
+
+
 def test_news_feed_down_blocks() -> tuple[bool, str]:
     """If the calendar cannot be read, entries must be blocked, not assumed safe."""
     now = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -3083,6 +3231,11 @@ TESTS = [
     ("Session windows", test_session_windows),
     ("News blackout gate", test_news_blackout),
     ("News feed down blocks entries", test_news_feed_down_blocks),
+    ("Red calendar news blocks even without keyword", test_red_calendar_news_blocks_even_without_keyword),
+    ("Pending order is cancelled before red news", test_pending_order_is_cancelled_before_red_news),
+    ("News break-even is booked as 0R", test_news_breakeven_instruction_is_booked_as_be),
+    ("News close closes the journal", test_news_close_instruction_closes_the_journal),
+    ("/fix corrects the last closed trade", test_fix_corrects_the_last_closed_trade),
     ("Calendar events survive storage", test_events_roundtrip_with_offset),
     ("Calendar usable gate", test_calendar_usable_gate),
     ("Entry price geometry", test_entry_price_geometry),

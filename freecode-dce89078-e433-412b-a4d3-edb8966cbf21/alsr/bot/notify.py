@@ -543,8 +543,11 @@ def _fill_of(sig: dict) -> float:
 TOP_TIER_WORDS = (
     "non-farm", "nonfarm", "nfp", "payroll", "unemployment rate",
     "cpi", "consumer price", "core inflation", "pce",
+    "ppi", "producer price",
     "interest rate", "rate decision", "fomc", "federal funds",
-    "monetary policy decision", "ecb governing council", "ecb press conference",
+    "monetary policy decision", "monetary policy statement",
+    "main refinancing", "deposit facility rate",
+    "ecb governing council", "ecb press conference",
     "gdp",
 )
 
@@ -689,6 +692,7 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
         "CANCELLED": "⚪ скасовано",
         "EXPIRED": "⌛ прострочено",
         "UNDETERMINED": "❔ результат неясний",
+        "MANUAL_EXIT": "✅ закрито вручну",
     }.get(status, status)
     # A break-even exit is recorded as SL_HIT because that is where the stop sat, but
     # a red "stop" icon on a zero-result trade reads as a loss. Say what happened.
@@ -727,7 +731,8 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
     if not kind and status == "CANCELLED" and "Вхід не активовано" in str(res.get("note") or ""):
         kind = "NO_ENTRY"
     stop_now = sig.get("trail_stop")
-    closed = status in ("SL_HIT", "CANCELLED", "EXPIRED", "UNDETERMINED", "TP1_HIT", "TP2_HIT", "TP3_HIT")
+    closed = status in ("SL_HIT", "CANCELLED", "EXPIRED", "UNDETERMINED", "MANUAL_EXIT",
+                        "TP1_HIT", "TP2_HIT", "TP3_HIT")
     plan = []
     if stop_now is not None and not closed:
         # Where the stop is now, and how far it moved. Plain text, not markup: these
@@ -746,7 +751,7 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
             plan.append("Закрив трейлінг — прибуток зафіксовано.")
         elif kind == "BE":
             plan.append("Закрив беззбиток — нульовий результат.")
-        elif kind == "NO_ENTRY":
+        elif kind in ("NO_ENTRY", "NEWS"):
             # The owner trades these by hand: he places a limit order when the card
             # arrives and keeps it until something tells him otherwise. The old text
             # said only "nothing was opened", which is true of the bot and false of
@@ -754,6 +759,8 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
             # invisible. Name the action. The note above already explains why there
             # was no entry, so only the action is added here.
             plan.append("Зніми лімітний ордер, якщо він ще стоїть — вікно входу закрилось.")
+        elif kind == "NEWS_CLOSE":
+            plan.append("Угоду закрито перед релізом — так вимагає правило новин.")
     elif status == "ACTIVE" and sig.get("trail_start_r") is not None:
         # Direction-neutral on purpose: for a SELL the stop travels downwards, so any
         # wording built on "above"/"below" would be wrong half the time. Skipped when
