@@ -118,6 +118,68 @@ def _today_counts(store, now: datetime) -> dict:
     return {"issued": traded + cancelled, "traded": traded, "cancelled": cancelled}
 
 
+def today_news(store, now: datetime) -> tuple[list[dict], bool]:
+    """Події EUR/USD на сьогодні (high/medium) і чи календар взагалі відомий.
+
+    Повертається саме те, що лежить у сховищі: жодних вигаданих подій. Другий
+    елемент — «чи є календар узагалі»: порожній список подій сьогодні може
+    означати і «справді тихо», і «календар жодного разу не завантажився». Це
+    різні речі, і друге має звучати як попередження, а не як спокій.
+    """
+    from markettime import WAW
+
+    start, end, _ = day_bounds(now)
+    try:
+        events = store.list_events(start, end)
+    except Exception:  # noqa: BLE001 - статус не має падати через новини
+        events = []
+    rows = []
+    for e in events:
+        if e.get("currency") not in ("EUR", "USD"):
+            continue
+        if str(e.get("source", "")).startswith("Economic calendar"):
+            rows.append(e)
+        elif str(e.get("impact", "")).lower() in ("high", "medium"):
+            rows.append(e)
+    rows.sort(key=lambda e: e["time_utc"])
+    try:
+        week = store.list_events(start - timedelta(days=1), start + timedelta(days=7))
+    except Exception:  # noqa: BLE001
+        week = []
+    has_calendar = any(str(e.get("source", "")).startswith("Economic calendar") for e in week)
+    recent = [e for e in rows
+              if str(e.get("impact", "")).lower() in ("high", "medium")]
+    return recent, has_calendar
+
+
+def format_news_today(events: list[dict], has_calendar: bool, limit: int = 10) -> str:
+    """Ранковий список новин EUR/USD: час за Варшавою, важливість, валюта."""
+    from markettime import WAW
+
+    lines = ["Новини EUR/USD на сьогодні:"]
+    if not events and not has_calendar:
+        lines.append("Календар новин недоступний — новинний ризик невідомий, нові входи заблоковані.")
+        return "\n".join(lines)
+    if not events:
+        lines.append("High/medium-impact подій у календарі немає.")
+        return "\n".join(lines)
+    for e in events[:limit]:
+        impact = str(e.get("impact", "")).lower()
+        badge = "🔴" if impact == "high" else "🟠"
+        stamp = e["time_utc"].astimezone(WAW).strftime("%H:%M")
+        line = f"{stamp} {badge} {e.get('title', '')} ({e.get('currency', '')})"
+        if e.get("actual"):
+            line += f" — факт {e['actual']}"
+            if e.get("forecast"):
+                line += f", прогноз {e['forecast']}"
+        elif e.get("forecast"):
+            line += f" — прогноз {e['forecast']}"
+        lines.append(line)
+    if len(events) > limit:
+        lines.append(f"…і ще {len(events) - limit} подій у календарі.")
+    return "\n".join(lines)
+
+
 def facts(store, now: datetime | None = None) -> dict:
     """Усе, що потрібно сказати, зібране в одному місці — для повідомлення й /health."""
     now = now or datetime.now(timezone.utc)
@@ -155,12 +217,14 @@ def facts(store, now: datetime | None = None) -> dict:
     if state.get("last_error"):
         problems.append(f"останній збій: {str(state['last_error'])[:120]}")
 
+    news_today, news_calendar = today_news(store, now)
     return {
         "now": now, "age_min": age, "stale_after_min": stale_after,
         "interval_min": interval, "pending": pending,
         "active": active, "waiting": waiting,
         "today": _today_counts(store, now),
         "yesterday": {"n": y_count, "r": round(y_r, 2)},
+        "news_today": news_today, "news_calendar": news_calendar,
         "problems": problems,
         "paused": bool(state.get("paused")),
     }
@@ -203,6 +267,10 @@ def format_status(f: dict) -> str:
 
     if f["paused"]:
         lines.append("⏸ Сигнали призупинено командою /pause — нагадай /resume")
+    # Ранковий звіт про новини — у тому самому повідомленні, не окремим: канал
+    # власника має залишатися одним повідомленням на добу плюс угоди.
+    lines.append("")
+    lines.append(format_news_today(f.get("news_today", []), bool(f.get("news_calendar"))))
     lines.append(f"Версія {_version()}")
     return "\n".join(lines)
 

@@ -161,9 +161,50 @@ T0 = int(datetime(2026, 11, 23, 10, 0, tzinfo=UTC).timestamp())
 def test_lifecycle_sl() -> tuple[bool, str]:
     now = datetime(2026, 11, 23, 10, 10, tzinfo=UTC)
     sig = _signal()
-    event = advance(sig, [_c(T0, 1.1000, 1.1006, 1.0984, 1.0990)], now)
+    # Since 2.8.16 a stop needs the bar to confirm it: a close beyond the stop (or
+    # a wick more than 2 pips through it). This bar closes below 1.0985.
+    event = advance(sig, [_c(T0, 1.1000, 1.1006, 1.0982, 1.0983)], now)
     ok = event is not None and event["status"] == "SL_HIT"
     return ok, event["status"] if event else "no event"
+
+
+def test_wick_touching_stop_does_not_close_trade() -> tuple[bool, str]:
+    """Live case 2026-12-16: a wick below the stop that closed back above it.
+
+    The owner's MT5 never reached that price and his trade stayed open, while the
+    bot sent "🛑 стоп" on the low of the 09:20 UTC M5 bar (1.07135, close 1.07181).
+    """
+    filled = datetime(2026, 12, 16, 8, 50, tzinfo=UTC)
+    sig = _signal(id="TEST-WICK", status="ACTIVE", fill_price=1.07250,
+                  stop=1.07150, trail_stop=1.07150,
+                  created_at=filled.isoformat(), filled_at=filled.isoformat(),
+                  updated_at=filled.isoformat())
+    now = datetime(2026, 12, 16, 9, 25, tzinfo=UTC)
+    bars = [_c(int(filled.timestamp()), 1.07158, 1.07181, 1.07135, 1.07181)]
+    state = evaluate_signal(sig, bars, now)
+    ok = state["event"] is None
+    return ok, "no stop on a 1.5-pip wick that closed back" if ok else f"closed as {state['event']['status']}"
+
+
+def test_stop_confirmed_by_close_or_deep_wick() -> tuple[bool, str]:
+    """A real stop still closes: close beyond it, or a wick far through it."""
+    filled = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    sig = _signal(id="TEST-CONF", status="ACTIVE", fill_price=1.1005,
+                  created_at=filled.isoformat(), filled_at=filled.isoformat(),
+                  updated_at=filled.isoformat())
+    now = datetime(2026, 11, 23, 10, 10, tzinfo=UTC)
+    # low only 1 pip past the stop; the CLOSE (1.0983) is below 1.0985.
+    by_close = advance(sig, [_c(T0 + 300, 1.1000, 1.1002, 1.0984, 1.0983)], now)
+    # closes back at 1.0995, but the wick goes 3 pips through the stop.
+    by_wick = advance(sig, [_c(T0 + 300, 1.1000, 1.1002, 1.0982, 1.0995)], now)
+    ok = (
+        by_close is not None and by_close["status"] == "SL_HIT"
+        and by_close["price"] == 1.0985 and by_close["exit_kind"] == "SL"
+        and by_wick is not None and by_wick["status"] == "SL_HIT"
+        and by_wick["price"] == 1.0985
+    )
+    return ok, (f"close→{by_close['status'] if by_close else None}, "
+                f"deep wick→{by_wick['status'] if by_wick else None}")
 
 
 def test_lifecycle_tp1() -> tuple[bool, str]:
@@ -1167,6 +1208,49 @@ def test_cancelled_setup_is_not_reissued() -> tuple[bool, str]:
     return ok, f"через 70 хв={bool(blocked)}, через 3 год={bool(allowed)}"
 
 
+def test_closed_trade_is_not_reissued_in_same_zone() -> tuple[bool, str]:
+    """Після закритої угоди той самий сетап у тій самій зоні не видається 24 год.
+
+    Скарга власника 19.12: стоп або трейлінг закривав угоду, і за кілька хвилин
+    прилітав той самий FVG_PULLBACK. Бектест (tools/fvg_spam_test.py) показав, що
+    такі повтори збиткові, а їх вилучення поліпшує результат на всіх трьох вікнах.
+    """
+    from scan import _duplicate
+
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    closed = {"id": "A1", "side": "BUY", "setup": "FVG_PULLBACK", "status": "SL_HIT",
+              "entry_low": 1.10000, "entry_high": 1.10040, "trigger": 1.10040,
+              "r_result": -1.0, "resolved_at": "2026-12-19T10:00:00+00:00",
+              "created_at": "2026-12-19T09:00:00+00:00"}
+
+    def cand(side="BUY", lo=1.10001, hi=1.10041, setup="FVG_PULLBACK"):
+        return Candidate(side=side, setup=setup, entry_low=lo, entry_high=hi,
+                         trigger=hi if side == "BUY" else lo, stop=1.0990, tp1=1.1020,
+                         tp2=1.1030, tp3=None, rr=2.0, risk_pips=10.0, reward_pips=20.0,
+                         expected_hold_min=60, max_hold_min=210, grade="A", score=90,
+                         context={}, why=[], cancel_rules=[], invalidations=[])
+
+    same = _duplicate(cand(), [], [closed], now)                     # 2 год після стопу
+    other_zone = _duplicate(cand(lo=1.10400, hi=1.10440), [], [closed], now)
+    other_side = _duplicate(cand(side="SELL"), [], [closed], now)
+    tomorrow = _duplicate(cand(), [], [closed], now + timedelta(hours=26))
+    # A winning close: only the short instant pause applies, re-entry later is allowed.
+    won = {**closed, "r_result": 1.6}
+    win_soon = _duplicate(cand(), [], [won], datetime(2026, 12, 19, 10, 5, tzinfo=UTC))
+    win_later = _duplicate(cand(), [], [won], datetime(2026, 12, 19, 11, 30, tzinfo=UTC))
+    # A cancelled setup is still handled by the old 120-minute rule, not by this one.
+    cancelled = {**closed, "status": "CANCELLED", "r_result": 0.0,
+                 "resolved_at": "2026-12-19T11:00:00+00:00"}
+    after_cancel = _duplicate(cand(), [], [cancelled], now + timedelta(hours=4))
+    ok = (same is not None and other_zone is None and other_side is None
+          and tomorrow is None and win_soon is not None and win_later is None
+          and after_cancel is None)
+    return ok, (f"стоп 2 год={bool(same)}, інша зона={bool(other_zone)}, "
+                f"інший бік={bool(other_side)}, через 26 год={bool(tomorrow)}, "
+                f"плюс 5 хв={bool(win_soon)}, плюс 1.5 год={bool(win_later)}, "
+                f"скасований через 4 год={bool(after_cancel)}")
+
+
 def test_signal_template() -> tuple[bool, str]:
     """The short card must still say everything the owner has to act on.
 
@@ -2031,6 +2115,60 @@ def test_daily_status_says_the_day_was_quiet() -> tuple[bool, str]:
             "без тривоги": "⚠️" not in text,
         }
         return all(checks.values()), ", ".join(f"{k}={'ок' if v else 'НІ'}" for k, v in checks.items())
+    finally:
+        _daily.ENV = saved
+
+
+def test_daily_status_lists_todays_news() -> tuple[bool, str]:
+    """Ранковий статус несе список новин EUR/USD на сьогодні (запит 19.12).
+
+    Тільки high/medium-impact, час за Варшавою, без low-шумy. Якщо календаря
+    немає взагалі — це попередження, а не «тихо»: без календаря входи заблоковані.
+    """
+    import tempfile
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    import daily as _daily
+    import store as _store
+
+    waw = ZoneInfo("Europe/Warsaw")
+    now = _dt(2026, 12, 16, 9, 0, tzinfo=waw)
+    store = _store.Store(sqlite_path=tempfile.mktemp(suffix=".db"))
+    store.set_state(last_ok_at=now.astimezone(UTC).isoformat(), last_error=None)
+    saved = _daily.ENV
+    _daily.ENV = _daily_env(9)
+    try:
+        empty = _daily.format_status(_daily.facts(store, now))
+        cal = "Economic calendar (free weekly feed)"
+        store.save_events([
+            {"id": "e1", "title": "CPI m/m", "currency": "USD", "impact": "high",
+             "time_utc": _dt(2026, 12, 16, 15, 30, tzinfo=waw), "source": cal,
+             "url": None, "actual": None, "forecast": "0.3%", "previous": "0.2%"},
+            {"id": "e2", "title": "Industrial Production m/m", "currency": "EUR",
+             "impact": "medium", "time_utc": _dt(2026, 12, 16, 11, 0, tzinfo=waw),
+             "source": cal, "url": None, "actual": None, "forecast": None, "previous": None},
+            {"id": "e3", "title": "Fed Speak", "currency": "USD", "impact": "low",
+             "time_utc": _dt(2026, 12, 16, 12, 0, tzinfo=waw), "source": cal,
+             "url": None, "actual": None, "forecast": None, "previous": None},
+            {"id": "e4", "title": "GDP q/q", "currency": "USD", "impact": "high",
+             "time_utc": _dt(2026, 12, 17, 15, 30, tzinfo=waw), "source": cal,
+             "url": None, "actual": None, "forecast": None, "previous": None},
+            {"id": "e5", "title": "Retail Sales m/m", "currency": "USD", "impact": "high",
+             "time_utc": _dt(2026, 12, 14, 15, 30, tzinfo=waw), "source": cal,
+             "url": None, "actual": None, "forecast": None, "previous": None},
+        ])
+        text = _daily.format_status(_daily.facts(store, now))
+        checks = {
+            "немає календаря — попередження": "Календар новин недоступний" in empty,
+            "заголовок новин": "Новини EUR/USD на сьогодні:" in text,
+            "high є": "15:30 🔴 CPI m/m (USD)" in text and "прогноз 0.3%" in text,
+            "medium є": "11:00 🟠 Industrial Production m/m (EUR)" in text,
+            "low немає": "Fed Speak" not in text,
+            "інші дні немає": "GDP q/q" not in text and "Retail Sales" not in text,
+            "бот живий": "✅ Бот живий" in text,
+        }
+        return all(checks.values()), ", ".join(f"{k}={'ок' if v else 'НІ'}"
+                                               for k, v in checks.items())
     finally:
         _daily.ENV = saved
 
@@ -3214,6 +3352,40 @@ def test_fix_corrects_the_last_closed_trade() -> tuple[bool, str]:
     return ok, f"R {stored.get('r_result')} (було {stored.get('bot_r_result')}), /fix у довідці"
 
 
+def test_reopen_returns_false_stop_trade_to_work() -> tuple[bool, str]:
+    """When the bot closed a trade on a false stop, /reopen puts it back under care."""
+    import tempfile
+
+    from commands import handle_command
+    from store import Store
+
+    path = os.path.join(tempfile.mkdtemp(), "reopen.db")
+    store = Store("", sqlite_path=path)
+    now = datetime.now(UTC)
+    sig = _signal(id="TEST-REOPEN", status="SL_HIT", fill_price=1.1005,
+                  trail_stop=1.0985, r_result=-1.0,
+                  created_at=(now - timedelta(hours=2)).isoformat(),
+                  updated_at=(now - timedelta(hours=1)).isoformat(),
+                  resolved_at=(now - timedelta(hours=1)).isoformat(),
+                  resolution={"status": "SL_HIT", "price": 1.0985,
+                              "ts": int(now.timestamp()) - 3600,
+                              "note": "SL досягнуто на 1.09850.", "exit_kind": "SL"})
+    store.save_signal(sig)
+    store.claim_message("update:TEST-REOPEN:SL_HIT", "signal_update", "TEST-REOPEN")
+    reply = handle_command(store, "/reopen")
+    stored = store.list_signals(limit=5)[0]
+    ok = (
+        stored["status"] == "ACTIVE"
+        and stored.get("r_result") is None
+        and stored.get("resolution") is None
+        and stored.get("bot_r_result") == -1.0
+        and stored.get("trail_stop") == 1.0985
+        and not store.message_exists("update:TEST-REOPEN:SL_HIT")
+        and "знову веду" in reply
+    )
+    return ok, f"статус {stored['status']}, стоп {stored.get('trail_stop')}, ключ закриття звільнено"
+
+
 def test_news_feed_down_blocks() -> tuple[bool, str]:
     """If the calendar cannot be read, entries must be blocked, not assumed safe."""
     now = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -3233,6 +3405,9 @@ TESTS = [
     ("News feed down blocks entries", test_news_feed_down_blocks),
     ("Red calendar news blocks even without keyword", test_red_calendar_news_blocks_even_without_keyword),
     ("Pending order is cancelled before red news", test_pending_order_is_cancelled_before_red_news),
+    ("False wick below stop does not close", test_wick_touching_stop_does_not_close_trade),
+    ("Stop confirmed by close or deep wick", test_stop_confirmed_by_close_or_deep_wick),
+    ("/reopen returns a false-stop trade", test_reopen_returns_false_stop_trade_to_work),
     ("News break-even is booked as 0R", test_news_breakeven_instruction_is_booked_as_be),
     ("News close closes the journal", test_news_close_instruction_closes_the_journal),
     ("/fix corrects the last closed trade", test_fix_corrects_the_last_closed_trade),
@@ -3272,6 +3447,7 @@ TESTS = [
     ("Daily status arrives once a day", test_daily_status_arrives_once_a_day),
     ("Daily status greets right after install", test_daily_status_sends_once_immediately_after_install),
     ("Daily status says the day was quiet", test_daily_status_says_the_day_was_quiet),
+    ("Daily status lists today's news", test_daily_status_lists_todays_news),
     ("Daily status reports a problem", test_daily_status_reports_a_problem_in_the_same_message),
     ("Daily status shows an open trade", test_daily_status_shows_an_open_trade),
     ("Daily status agrees with /health", test_daily_status_and_health_agree_on_staleness),
@@ -3326,6 +3502,7 @@ TESTS = [
     ("Fill and stop on one bar", test_same_bar_fill_and_stop_is_announced),
     ("Break-even is announced", test_break_even_is_announced),
     ("Cancelled setup is not reissued", test_cancelled_setup_is_not_reissued),
+    ("Closed trade is not reissued in the same zone", test_closed_trade_is_not_reissued_in_same_zone),
     ("Cancelled signal keeps the daily slot", test_cancelled_signal_does_not_use_daily_limit),
     ("Settings decode on both backends", test_settings_decode_on_both_backends),
     ("Calendar backs off after a 429", test_calendar_due_backs_off_after_failure),

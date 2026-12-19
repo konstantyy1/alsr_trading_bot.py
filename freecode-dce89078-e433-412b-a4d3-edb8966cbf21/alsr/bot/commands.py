@@ -7,7 +7,7 @@ import notify
 from analysis import analyse, day_week_levels
 from config import ENV, PIP, chat_id, telegram_ready
 from datafeed import build_snapshot
-from lifecycle import positions_summary
+from lifecycle import entry_price_of, positions_summary
 from markettime import day_bounds, news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
@@ -25,6 +25,7 @@ HELP_TEXT = "\n".join([
     "/took [ціна] — я зайшов вручну, веди цю угоду",
     "/closed [ціна] — я закрив вручну, запиши мій реальний вихід",
     "/fix [ціна] — виправити ціну виходу останньої закритої угоди",
+    "/reopen — я ще в угоді: повернути останню закриту стопом угоду в роботу",
     "/stats — статистика і відсоток виграшів",
     "/history — останні сигнали",
     "/why — чому останнє рішення таке",
@@ -246,6 +247,9 @@ def handle_command(store: Store, text: str) -> str:
 
     if cmd == "/fix":
         return _cmd_fix(store, text, now)
+
+    if cmd == "/reopen":
+        return _cmd_reopen(store, now)
 
     if cmd == "/history":
         recent = store.list_signals(limit=12)
@@ -564,5 +568,70 @@ def _cmd_fix(store: Store, text: str, now) -> str:
     ]
     if was is not None and abs(float(was) - updated["r_result"]) > 0.005:
         lines.append(f"<i>Було {float(was):+.2f}R — журнал тепер показує твою ціну.</i>")
+    lines += ["", f"<i><code>{notify._esc(sig['id'])}</code></i>"]
+    return "\n".join(lines)
+
+
+def _cmd_reopen(store: Store, now) -> str:
+    """Put back under the bot's care a trade it closed on a stop, when that stop was false.
+
+    On 2026-12-16 the bot reported a stop on a 5-minute wick while the owner's MT5
+    never reached that price and the position was still open. Fixing the rule stops
+    the next such message, but this trade was already marked closed and the bot
+    stopped following it - which is exactly what the owner had to do by hand.
+    `/reopen` restores the latest stop-closed trade as ACTIVE with the stop it had,
+    clears the bot's result (keeping it under `bot_r_result` for the journal) and
+    frees the close-message key so the next real exit is announced again.
+    """
+    if store.list_signals(statuses=["ACTIVE", "READY"], limit=10):
+        return ("У журналі вже є активна угода або відкритий сигнал — "
+                "повертати ще одну не буду. Спершу /closed, якщо та вже закрита.")
+
+    closed = [s for s in store.list_signals(limit=30)
+              if s.get("status") == "SL_HIT" and s.get("resolved_at")]
+    if not closed:
+        return "Останніх закритих стопом угод немає — повертати нічого."
+
+    sig = sorted(closed, key=lambda s: s.get("resolved_at") or "")[-1]
+    resolved = notify._dt(sig.get("resolved_at"))
+    if resolved is not None and (now - resolved) > timedelta(days=1):
+        return "Останній стоп був давніше за добу — повертати його в роботу вже не буду."
+
+    res = sig.get("resolution") or {}
+    stop_now = round(float(res.get("price") or sig.get("trail_stop") or sig["stop"]), 5)
+    entry = entry_price_of(sig)
+    was = sig.get("r_result")
+
+    updated = dict(sig)
+    updated.setdefault("bot_resolution", sig.get("resolution"))
+    updated.setdefault("bot_r_result", was)
+    updated["status"] = "ACTIVE"
+    updated["trail_stop"] = stop_now
+    updated["reopened_at"] = now.isoformat()
+    updated["updated_at"] = now.isoformat()
+    for key in ("resolution", "r_result", "resolved_at", "closed_ts",
+                "manual_exit_price", "manual_exit_at"):
+        updated.pop(key, None)
+    store.save_signal(updated)
+
+    # The close notice for this trade was already sent under `update:{id}:{status}`.
+    # Free that key, or a real close later would be swallowed as a duplicate.
+    for status in ("SL_HIT", "MANUAL_EXIT", "EXPIRED", "UNDETERMINED"):
+        key = f"update:{sig['id']}:{status}"
+        try:
+            store.release_message(key)
+            store.outbox_done(key)
+        except Exception:  # noqa: BLE001 - a missing key is fine; never block reopening
+            pass
+
+    store.log("info", "manual", f"{sig['id']} повернуто в роботу, стоп {stop_now:.5f}")
+    lines = [
+        "<b>🔄 Угоду знову веду</b>",
+        f"{sig['side']} · вхід <b>{entry:.5f}</b> · стоп <b>{stop_now:.5f}</b>",
+        "Бот знову стежить за цією угодою: беззбиток, трейлінг і новини працюють як раніше.",
+    ]
+    if was is not None:
+        lines.append(f"<i>Хибний стоп {float(was):+.2f}R прибрано з результату "
+                     f"(збережено як bot_r_result).</i>")
     lines += ["", f"<i><code>{notify._esc(sig['id'])}</code></i>"]
     return "\n".join(lines)

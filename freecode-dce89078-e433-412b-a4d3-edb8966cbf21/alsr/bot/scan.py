@@ -25,6 +25,28 @@ TRAIL_NOTIFY_PIPS = 1.5
 DUPLICATE_COOLDOWN_MIN = 120
 DUPLICATE_COOLDOWN_PIPS = 8.0
 
+# No repeated alert for the same idea right after it played out. The owner's
+# complaint on 2026-12-19: stop or trailing closes were followed within minutes by
+# the same FVG_PULLBACK alert, sometimes every scan. Backtested with
+# tools/fvg_spam_test.py on three frozen windows (bars59, 12.12, 18.12), live slot
+# accounting, spread 1.2:
+#
+#   rule                                   bars59      12.12       18.12
+#   no rule (current)                     +30.06R     +23.46R     +22.32R
+#   no repeat at all for 24h              +28.13R     +24.85R     +23.71R  (worse on bars59)
+#   no repeat after a LOSING trade 24h    +30.06R     +23.46R     +22.32R  (same on all three)
+#
+# A blanket 24h ban looks attractive on the two recent windows but costs 1.93R on
+# the 59-day reference: re-entering a zone after a WINNING close was a net plus
+# (+1.61R on 18.11, +1.65R on 08.10). After a losing close the repeat only ever
+# produced 0.00R or -1.00R, so that is what gets blocked for a day. Every close,
+# win or loss, also gets a short pause so the next scan cannot re-send the same
+# setup in the same zone immediately - the exact "spam" the owner described.
+SAME_ZONE_INSTANT_MIN = 8
+SAME_ZONE_LOSS_COOLDOWN_MIN = 24 * 60
+SAME_ZONE_PIPS = 4.0
+SAME_ZONE_OVERLAP = 0.5
+
 # How often the free weekly calendar may be READ, and how long to wait after it
 # refuses. The host rate-limits by IP (HTTP 429) and blocks whole ranges, so the
 # second number matters more than the first: backing off after a failure is what
@@ -774,7 +796,7 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                     # without it the bot re-issued the same idea minutes after
                     # telling the owner it was off (106B -> A8E4 on 2026-11-25).
                     dupe = _duplicate(decision.candidate, open_now,
-                                      store.list_signals(limit=12), now)
+                                      store.list_signals(limit=60), now)
                     if dupe:
                         result.details.append(dupe)
                     else:
@@ -1010,7 +1032,56 @@ def _duplicate(candidate, open_signals: list[dict],
         if (now - since) < timedelta(minutes=DUPLICATE_COOLDOWN_MIN):
             return (f"той самий сетап щойно скасовано ({s.get('id')}) — "
                     f"чекаємо {DUPLICATE_COOLDOWN_MIN} хв, щоб не видавати його вдруге")
+
+    # The same idea after it already played out. Only a setup that closed as a real
+    # trade counts: a cancelled setup is handled above with its shorter window.
+    for s in recent_signals:
+        if s.get("side") != candidate.side or s.get("setup") != candidate.setup:
+            continue
+        if str(s.get("status")) not in CLOSED_STATUSES:
+            continue
+        closed = _ts(s.get("resolved_at")) or _ts(s.get("updated_at")) or _ts(s.get("created_at"))
+        if closed is None or now < closed:
+            continue
+        age_min = (now - closed).total_seconds() / 60.0
+        try:
+            r_result = float(s.get("r_result") or 0.0)
+        except (TypeError, ValueError):
+            r_result = 0.0
+        if age_min < SAME_ZONE_INSTANT_MIN:
+            pass
+        elif r_result < 0 and age_min < SAME_ZONE_LOSS_COOLDOWN_MIN:
+            pass
+        else:
+            continue
+        try:
+            lo, hi = float(s["entry_low"]), float(s["entry_high"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not _same_zone(candidate.entry_low, candidate.entry_high, lo, hi):
+            continue
+        if r_result < 0:
+            return (f"той самий сетап {s.get('setup')} {s.get('side')} уже закрито "
+                    f"збитком ({s.get('status')}, {s.get('id')}) у цій зоні — повторно не "
+                    f"видаємо {SAME_ZONE_LOSS_COOLDOWN_MIN // 60} год, щоб не входити двічі "
+                    f"в одну й ту саму ідею")
+        return (f"той самий сетап {s.get('setup')} {s.get('side')} щойно закрито "
+                f"({s.get('id')}) у цій зоні — пауза {SAME_ZONE_INSTANT_MIN} хв, "
+                f"щоб не слати повтор одразу після закриття")
     return None
+
+
+def _same_zone(alo: float, ahi: float, blo: float, bhi: float) -> bool:
+    """Чи це та сама зона входу: перекриття хоча б половини меншої або центри близько."""
+    try:
+        alo, ahi, blo, bhi = float(alo), float(ahi), float(blo), float(bhi)
+    except (TypeError, ValueError):
+        return False
+    width = min(ahi - alo, bhi - blo)
+    overlap = min(ahi, bhi) - max(alo, blo)
+    if width > 0 and overlap / width >= SAME_ZONE_OVERLAP:
+        return True
+    return abs((alo + ahi) / 2 - (blo + bhi) / 2) / PIP <= SAME_ZONE_PIPS
 
 
 def _advance_open(sig: dict, state_now: dict, store: Store, now: datetime,

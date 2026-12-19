@@ -14,6 +14,12 @@ slices and never worse than -0.10R in the remaining three.
 If one candle touches both the stop and a reference level, the intrabar order is
 unknowable, so the stop is scored - the conservative choice. Nothing is ever
 back-dated or re-labelled after the fact.
+
+Since 2.8.16 a stop is only booked when the bar CONFIRMS it: a close at or beyond
+the stop, or a wick at least SL_WICK_BUFFER_PIPS (2.0) through it. A shallow wick
+that touches the level and closes back is a feed artefact, not a broker fill - the
+live case was a 1.5-pip wick on 2026-12-16 reported as a stop while MT5 never
+reached that price.
 """
 from __future__ import annotations
 
@@ -60,6 +66,21 @@ ENTRY_WAIT_MIN = 60
 # gives back most of an M5 move that has already turned.
 BE_ON_CLOSE = _flag("BE_ON_CLOSE", True)
 TRAIL_FROM_CLOSE = _flag("TRAIL_FROM_CLOSE", False)
+
+# Stop confirmation. The feed is a delayed mid-price series without bid/ask, while
+# the owner's stop sits at his broker (MT5), where prices differ by fractions of a
+# pip and highs/lows can differ as well. A wick that touches the stop for seconds
+# and closes back is NOT proof the stop traded there: on 2026-12-16 the bot sent
+# "🛑 стоп" for a 5-minute wick to 1.07135 that closed at 1.07181, while the
+# owner's MT5 never reached the stop and the trade was still open.
+#
+# A stop therefore counts only when the bar CLOSES at/beyond it, or when the bar's
+# extreme goes beyond it by SL_WICK_BUFFER_PIPS - more than the difference between
+# the feed and a broker. A shallow wick that recovers is ignored and the trade
+# stays open. When confirmed, the exit price is still the stop itself, as before.
+# Set SL_CONFIRM_CLOSE=false to restore the old touch rule (used for comparison).
+SL_CONFIRM_CLOSE = _flag("SL_CONFIRM_CLOSE", True)
+SL_WICK_BUFFER_PIPS = float(os.environ.get("SL_WICK_BUFFER_PIPS", "2.0") or 2.0)
 
 # Structural trailing: put the stop under the last confirmed swing on the higher
 # timeframes instead of a fixed ATR distance behind the peak.
@@ -193,6 +214,26 @@ def _atr_series(candles: list[Candle], period: int = ATR_PERIOD) -> list[float]:
         else:
             out[i] = (out[i - 1] * (period - 1) + tr) / period
     return out
+
+
+def _stop_hit(c: Candle, stop: float, is_buy: bool) -> bool:
+    """Did this CLOSED bar confirm that the stop was really reached?
+
+    With SL_CONFIRM_CLOSE on: a close at/beyond the stop counts, and so does a wick
+    that pierces it by at least SL_WICK_BUFFER_PIPS. A wick that only touches the
+    level and closes back on the safe side does not - that is the false stop that
+    booked a live trade closed while the owner's MT5 still had it open.
+    """
+    extreme = c.l if is_buy else c.h
+    if not SL_CONFIRM_CLOSE:
+        return (extreme <= stop) if is_buy else (extreme >= stop)
+    close_beyond = (c.c <= stop) if is_buy else (c.c >= stop)
+    if close_beyond:
+        return True
+    buf = SL_WICK_BUFFER_PIPS * PIP
+    if buf <= 0:
+        return False
+    return (extreme <= stop - buf) if is_buy else (extreme >= stop + buf)
 
 
 def _exit_kind(price: float, entry: float, original_stop: float) -> str:
@@ -392,7 +433,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
         # the exit price is the stop when the bar reached it. Losses are booked where
         # they were capped, not where the candle happened to end.
         if datetime.fromtimestamp(c.t + 300, tz=timezone.utc) - created_dt > timedelta(minutes=max_hold):
-            stop_reached = (c.l <= stop) if is_buy else (c.h >= stop)
+            stop_reached = _stop_hit(c, stop, is_buy)
             if stop_reached:
                 kind = _exit_kind(stop, entry, original_stop)
                 note = (f"Максимальний час утримання {max_hold} хв вичерпано, "
@@ -430,7 +471,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
 
         # Stop is judged before anything else on the bar, so a spike that runs to
         # +2R and collapses back is still an ordinary loss at the stop it opened with.
-        hit_stop = (c.l <= stop) if is_buy else (c.h >= stop)
+        hit_stop = _stop_hit(c, stop, is_buy)
         if hit_stop:
             kind = _exit_kind(stop, entry, original_stop)
             if kind == "SL":
