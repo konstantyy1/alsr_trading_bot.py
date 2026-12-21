@@ -37,6 +37,15 @@ class Risk:
     # at 1.0/1.5/2.0 pips spread. Score 85-86 was already thin, and below 80 the win
     # rate dropped to ~33% in the first half. A+ moved to 92 so the top grade keeps
     # meaning "rarest", not "everything above the floor".
+    #
+    # WARNING (score scale fixed after 2.8.17): back then the parts could add up to
+    # 115 and the total was clamped at 100, so a routine setup - aligned H4/H1, normal
+    # ATR, no spike, assumed spread, no news - already collected about 90 points and
+    # the 87 floor barely filtered anything. Since the fix 100 = every rule point met,
+    # so the SAME numbers now mean a much stricter bar (87 = 87% of all 115 points).
+    # These two values were chosen on the old inflated scale and are NOT re-validated
+    # on the new one; do not tune them by eye - re-run the backtest with the fixed
+    # engine first, and treat fewer signals as the expected consequence.
     min_score_ready: float = _f("MIN_SCORE_READY", 87)
     min_score_ap_lus: float = _f("MIN_SCORE_A_PLUS", 92)
     cost_pips: float = _f("COST_PIPS", 1.2)

@@ -93,14 +93,46 @@ def _base_context(frames: dict[str, Frame], note: str, levels_text: str, liq_tex
     }
 
 
+def _m15_break(m15: list, lookback: int = 40, scan: int = 8) -> dict | None:
+    """Most recent CLOSED M15 bar that closed outside the range of the 40 bars before it.
+
+    Returns the broken edge (prior high for a break up, prior low for a break down) and
+    the moment the breakout bar closed. The breakout bar is excluded from the range it
+    breaks, so the level is the edge as it existed BEFORE the breakout. The M15 frame's
+    range_high/range_low cannot be used for a retest: once the breakout bar closes, the
+    frame's range includes that bar, so the "retested" edge becomes the breakout bar's
+    own high and a real retest of the broken level is invisible.
+    """
+    closed = [c for c in m15 if c.complete]
+    if len(closed) < lookback + 1:
+        return None
+    for i in range(len(closed) - 1, max(len(closed) - 1 - scan, lookback - 1), -1):
+        prior = closed[i - lookback:i]
+        hi = max(c.h for c in prior)
+        lo = min(c.l for c in prior)
+        if closed[i].c > hi:
+            return {"side": "BUY", "level": hi, "width": hi - lo, "break_t": closed[i].t + 900}
+        if closed[i].c < lo:
+            return {"side": "SELL", "level": lo, "width": hi - lo, "break_t": closed[i].t + 900}
+    return None
+
+
 def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], min_risk_pips: float = 5.0, max_risk_pips: float = 35.0) -> list[Candidate]:
     q = snap.quote
-    m5, m15 = snap.candles["M5"], snap.candles["M15"]
+    # A setup may only be confirmed by candles that have CLOSED. The snapshot also
+    # carries the bar that is still forming; reading its close as if it were final
+    # meant a move that gave the signal could disappear before the bar ended, and the
+    # live bot was reading a different bar than the backtest (which only sees closed
+    # bars). The frames were already built from closed candles; the pattern code was not.
+    m5 = [c for c in snap.candles["M5"] if c.complete]
+    m15 = [c for c in snap.candles["M15"] if c.complete]
     if q is None or len(m5) < 40 or len(m15) < 30:
         return []
 
     f5, f15, f1, f4 = frames["M5"], frames["M15"], frames["H1"], frames["H4"]
-    price = q.mid
+    # Geometry comes from the close of the signal bar, exactly as in the backtest.
+    # The live mid is used only by evaluate() to refuse a chase.
+    price = m5[-1].c
     atr5 = f5.atr or 0.0004
     atr15 = f15.atr or 0.0006
     liq_above, liq_below = liquidity_targets(f15, price)
@@ -183,47 +215,72 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                     ))
 
     # 2) Breakout + retest of the M15 range edge.
+    # The level is always the edge as it was BEFORE the breakout bar. The M15 frame's
+    # range_high/range_low is the max/min of the last 40 closed bars, so once the
+    # breakout bar closes, that edge becomes the breakout bar's own extreme and a
+    # retest measured against it can never happen at the level that was broken.
+    # _m15_break reconstructs the broken edge with the breakout bar excluded from its
+    # own prior range, and the retest must come AFTER that bar has closed.
     rh, rl = f15.range_high, f15.range_low
-    if rh and rl and (rh - rl) > atr15 * 3:
-        broke_up = last.c > rh and prev.c <= rh
-        retest_up = any(c.l <= rh * 1.0002 and c.c > rh for c in m5[-3:])
-        if (broke_up or retest_up) and f1.structure != "bear":
-            risk = max(price - (rh - atr5 * 0.8), atr5 * 0.6)
-            stop = price - risk
-            tp1, tp2 = price + risk * 2, price + risk * 3.2
-            cancel, invalid = _common_rules("BUY", stop)
-            out.append(Candidate(
-                side="BUY", setup="BREAKOUT_RETEST",
-                entry_low=round(rh, 5), entry_high=round(rh + atr5 * 0.3, 5), trigger=rh,
-                stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
-                rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
-                expected_hold_min=60, max_hold_min=240,
-                context=_base_context(frames, f"пробій {_fmt(rh)} з ретестом", levels_text, liq_text),
-                why=[f"Ціна пробила верхню межу діапазону M15 ({_fmt(rh)}).",
-                     "Ретест утримався і M5 закрився над рівнем.",
-                     "Ціль — наступна ліквідність у напрямку."],
-                cancel_rules=cancel, invalidations=invalid,
-            ))
+    wide_frame = bool(rh and rl and (rh - rl) > atr15 * 3)
+    brk = _m15_break(m15)
+    last_m15_closed = m15[-1].t + 900
+    last_m15_is_breakout = bool(brk and brk["break_t"] == last_m15_closed)
+    # If the most recent closed M15 bar was itself the breakout, its high is not a
+    # range edge any more: a fresh break is not offered against it, only the retest
+    # of the edge that bar broke.
+    fresh_ok = wide_frame and not last_m15_is_breakout
+    broke_up = fresh_ok and last.c > rh and prev.c <= rh
+    broke_down = fresh_ok and last.c < rl and prev.c >= rl
 
-        broke_down = last.c < rl and prev.c >= rl
-        retest_down = any(c.h >= rl * 0.9998 and c.c < rl for c in m5[-3:])
-        if (broke_down or retest_down) and f1.structure != "bull":
-            risk = max((rl + atr5 * 0.8) - price, atr5 * 0.6)
-            stop = price + risk
-            tp1, tp2 = price - risk * 2, price - risk * 3.2
-            cancel, invalid = _common_rules("SELL", stop)
-            out.append(Candidate(
-                side="SELL", setup="BREAKOUT_RETEST",
-                entry_low=round(rl - atr5 * 0.3, 5), entry_high=round(rl, 5), trigger=rl,
-                stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
-                rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
-                expected_hold_min=60, max_hold_min=240,
-                context=_base_context(frames, f"пробій {_fmt(rl)} з ретестом", levels_text, liq_text),
-                why=[f"Ціна пробила нижню межу діапазону M15 ({_fmt(rl)}).",
-                     "Ретест утримався і M5 закрився під рівнем.",
-                     "Ціль — наступна ліквідність у напрямку."],
-                cancel_rules=cancel, invalidations=invalid,
-            ))
+    retest_up = retest_down = False
+    if brk and brk["width"] > atr15 * 3:
+        lvl = brk["level"]
+        # Closed M5 bars that finished at or after the breakout bar closed. The
+        # breakout bar itself is never counted as its own retest.
+        after = [c for c in m5 if c.t + 300 >= brk["break_t"]][-3:]
+        if brk["side"] == "BUY":
+            retest_up = last.c > lvl and any(c.l <= lvl * 1.0002 and c.c > lvl for c in after)
+        else:
+            retest_down = last.c < lvl and any(c.h >= lvl * 0.9998 and c.c < lvl for c in after)
+
+    up_level = brk["level"] if retest_up else rh
+    if (broke_up or retest_up) and up_level and f1.structure != "bear":
+        risk = max(price - (up_level - atr5 * 0.8), atr5 * 0.6)
+        stop = price - risk
+        tp1, tp2 = price + risk * 2, price + risk * 3.2
+        cancel, invalid = _common_rules("BUY", stop)
+        out.append(Candidate(
+            side="BUY", setup="BREAKOUT_RETEST",
+            entry_low=round(up_level, 5), entry_high=round(up_level + atr5 * 0.3, 5), trigger=up_level,
+            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+            rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
+            expected_hold_min=60, max_hold_min=240,
+            context=_base_context(frames, f"пробій {_fmt(up_level)}" + (" + ретест" if retest_up else ""), levels_text, liq_text),
+            why=[f"Ціна пробила верхню межу діапазону M15 ({_fmt(up_level)}).",
+                 "Ретест утримався і M5 закрився над рівнем." if retest_up else "Свічка M5 закрилася над рівнем (свіжий пробій).",
+                 "Ціль — наступна ліквідність у напрямку."],
+            cancel_rules=cancel, invalidations=invalid,
+        ))
+
+    down_level = brk["level"] if retest_down else rl
+    if (broke_down or retest_down) and down_level and f1.structure != "bull":
+        risk = max((down_level + atr5 * 0.8) - price, atr5 * 0.6)
+        stop = price + risk
+        tp1, tp2 = price - risk * 2, price - risk * 3.2
+        cancel, invalid = _common_rules("SELL", stop)
+        out.append(Candidate(
+            side="SELL", setup="BREAKOUT_RETEST",
+            entry_low=round(down_level - atr5 * 0.3, 5), entry_high=round(down_level, 5), trigger=down_level,
+            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+            rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
+            expected_hold_min=60, max_hold_min=240,
+            context=_base_context(frames, f"пробій {_fmt(down_level)}" + (" + ретест" if retest_down else ""), levels_text, liq_text),
+            why=[f"Ціна пробила нижню межу діапазону M15 ({_fmt(down_level)}).",
+                 "Ретест утримався і M5 закрився під рівнем." if retest_down else "Свічка M5 закрилася під рівнем (свіжий пробій).",
+                 "Ціль — наступна ліквідність у напрямку."],
+            cancel_rules=cancel, invalidations=invalid,
+        ))
 
     # 3) Trend continuation after M15 displacement.
     disp = f15.displacement
@@ -390,8 +447,11 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
     vol = 10 if 0.00045 <= atr15 <= 0.0022 else 6 if atr15 > 0.0003 else 0
     parts.append({"label": "Волатильність", "points": vol, "max": 10, "note": f"ATR M15 {atr15 / PIP:.1f} pips"})
 
-    last = snap.candles["M5"][-1]
-    spike = f5.atr > 0 and (last.h - last.l) > f5.atr * cfg.atr_spike_multiple
+    # The last CLOSED M5 bar, the same bar the pattern was detected on. Reading the
+    # forming bar here let a quiet open look like a spike (or hide a real one) that
+    # disappeared by the time the candle closed.
+    last = next((c for c in reversed(snap.candles["M5"]) if c.complete), None)
+    spike = last is not None and f5.atr > 0 and (last.h - last.l) > f5.atr * cfg.atr_spike_multiple
     parts.append({"label": "Не spike", "points": 0 if spike else 10, "max": 10,
                   "note": "аномальна свічка" if spike else "нормальна амплітуда"})
 
@@ -402,11 +462,17 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
     parts.append({"label": "Spread", "points": 5 if spread <= 1.2 else 3 if spread <= cfg.max_spread_pips else 0,
                   "max": 5, "note": f"{spread} pips (припущений)"})
 
-    obstacles = below if bull else above
+    # An obstacle is a liquidity level BETWEEN the entry and TP1, in the direction of
+    # the trade. The old test took the levels on the far side of the entry (below it
+    # for a BUY, above it for a SELL) and compared them by absolute distance, so a
+    # BUY was "blocked" by supports left behind and never by resistance in front.
     room = abs(c.tp1 - c.trigger)
-    blocked = any(0.0001 < abs(lvl - c.trigger) < room * 0.6 for lvl in obstacles)
+    if bull:
+        blocked = any(c.trigger + 0.0001 < lvl < c.trigger + room * 0.6 for lvl in above)
+    else:
+        blocked = any(c.trigger - room * 0.6 < lvl < c.trigger - 0.0001 for lvl in below)
     parts.append({"label": "Простір до перешкоди", "points": 2 if blocked else 10, "max": 10,
-                  "note": "перешкода ближче за TP1" if blocked else "чистий шлях"})
+                  "note": "перешкода на шляху до TP1" if blocked else "чистий шлях"})
 
     parts.append({"label": "Сесія", "points": 5 if session.quality == "PRIME" else 3 if session.quality == "GOOD" else 0,
                   "max": 5, "note": f"{session.active}{' / killzone' if session.in_killzone else ''}"})
@@ -414,6 +480,27 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
     covers = c.risk_pips > 0 and c.reward_pips / c.risk_pips >= 1.6 and c.risk_pips >= cfg.max_spread_pips * 2
     parts.append({"label": "Покриття витрат", "points": 5 if covers else 0, "max": 5, "note": f"R:R {c.rr}"})
     return parts
+
+
+def normalized_score(parts: list[dict]) -> int:
+    """Score as a share of ALL the rule points available, 0-100.
+
+    The parts add up to more than 100 possible points (115 since the obstacle check
+    was fixed), and the old code summed them and clamped at 100. That made the scale
+    lie: a candidate earning 100 of 115 and one earning all 115 both showed "100",
+    and a setup that met the routine conditions (aligned H4/H1, normal ATR, no
+    spike, assumed spread, no news) collected about 90 points before any of the
+    selective rules - liquidity in the way, confirmation by price, quality of the
+    session - were even looked at. The 87 threshold therefore filtered far less than
+    it appeared to. Now 100 means every rule was met, and 87 means 87% of all
+    available points. The thresholds were calibrated on the old inflated scale and
+    must be re-measured with a backtest before they are trusted again.
+    """
+    maximum = sum(p.get("max", 0) for p in parts)
+    if maximum <= 0:
+        return 0
+    earned = sum(max(0, min(p.get("points", 0), p.get("max", 0))) for p in parts)
+    return int(round(100 * earned / maximum))
 
 
 def daily_slot_block(signals_today: int, risk: Risk) -> str | None:
@@ -497,12 +584,14 @@ def evaluate(
 
     for cand in aligned:
         cand.score_parts = score_candidate(cand, frames, snap, session, news, data_cfg)
-        cand.score = max(0, min(100, sum(p["points"] for p in cand.score_parts)))
+        cand.score = normalized_score(cand.score_parts)
     raw = aligned
     raw.sort(key=lambda c: c.score, reverse=True)
     best = raw[0]
 
     details.extend(f"{p['label']}: {p['points']}/{p['max']} ({p['note']})" for p in best.score_parts)
+    details.append(f"Разом за правилами: {sum(p['points'] for p in best.score_parts)}/"
+                   f"{sum(p['max'] for p in best.score_parts)} → score {best.score}/100")
     best.grade = "A+" if best.score >= risk.min_score_ap_lus else "A" if best.score >= risk.min_score_ready else "B" if best.score >= 55 else "NO_TRADE"
 
     if best.grade in ("B", "NO_TRADE"):

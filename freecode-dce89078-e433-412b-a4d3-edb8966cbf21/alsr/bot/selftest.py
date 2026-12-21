@@ -3395,6 +3395,204 @@ def test_news_feed_down_blocks() -> tuple[bool, str]:
     return ok, f"feed down → {down.level}, feed ok → NONE"
 
 
+# ---------------------------------------------------------------- setup-engine defects (found 2026-12-21)
+def _test_snap(m5, m15, now, mid=None):
+    from datafeed import Quality, Quote, Snapshot
+
+    mid = m5[-1].c if mid is None else mid
+    quote = Quote(bid=mid - 0.00005, ask=mid + 0.00005, mid=mid, spread_pips=1.2, ts=now,
+                  provider="test", live=True, spread_is_assumed=True)
+    return Snapshot(quote=quote, candles={"M5": m5, "M15": m15, "H1": m15, "H4": m15},
+                    quality=Quality(True, "VERIFIED"), validator=None, generated_at=now)
+
+
+def _test_frames(m5, m15):
+    from analysis import analyse
+
+    return {"M5": analyse("M5", m5), "M15": analyse("M15", m15),
+            "H1": analyse("H1", m15), "H4": analyse("H4", m15)}
+
+
+def test_obstacle_must_lie_between_entry_and_tp1() -> tuple[bool, str]:
+    """Support left behind a BUY is not resistance in front of it.
+
+    Real defect in 2.8.17: the obstacle component took `below` for a BUY and `above`
+    for a SELL and compared them by absolute distance, so a BUY was "blocked" by
+    levels under the entry and never by a level on the way to TP1 (and the other way
+    round for a SELL). Four cases pin the direction down: an obstacle ahead must cost
+    points, a level behind the entry must not.
+    """
+    import signals as sig_mod
+    from analysis import Swing
+    from config import DataCfg
+    from markettime import NewsRisk
+
+    now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+    m5 = [_c(ts - (60 - i) * 300, 1.0995, 1.1000, 1.0990, 1.0998) for i in range(60)]
+    m15 = [_c(ts - (40 - i) * 900, 1.0992, 1.1004, 1.0988, 1.0998) for i in range(40)]
+    snap = _test_snap(m5, m15, now, mid=1.1000)
+    session = session_info(now)
+    news = NewsRisk("NONE", "чисто")
+
+    def space_point(side: str, level: float) -> int:
+        frames = _test_frames(m5, m15)
+        frames["H1"].swings = [Swing(1, level, "high" if side == "BUY" else "low")]
+        if side == "BUY":
+            c = Candidate(side="BUY", setup="TREND_CONTINUATION", entry_low=1.0998, entry_high=1.1000,
+                          trigger=1.1000, stop=1.0990, tp1=1.1030, tp2=1.1050, tp3=None, rr=3.0,
+                          risk_pips=10.0, reward_pips=30.0, expected_hold_min=60, max_hold_min=240,
+                          context={}, why=[], cancel_rules=[], invalidations=[])
+        else:
+            c = Candidate(side="SELL", setup="TREND_CONTINUATION", entry_low=1.1000, entry_high=1.1002,
+                          trigger=1.1000, stop=1.1010, tp1=1.0970, tp2=1.0950, tp3=None, rr=3.0,
+                          risk_pips=10.0, reward_pips=30.0, expected_hold_min=60, max_hold_min=240,
+                          context={}, why=[], cancel_rules=[], invalidations=[])
+        parts = sig_mod.score_candidate(c, frames, snap, session, news, DataCfg())
+        return next(p["points"] for p in parts if p["label"] == "Простір до перешкоди")
+
+    buy_ahead = space_point("BUY", 1.1012)    # 12 pips ahead, inside 60% of the 30-pip room
+    buy_behind = space_point("BUY", 1.0994)   # support left behind
+    sell_ahead = space_point("SELL", 1.0988)  # 12 pips below, on the way to TP1
+    sell_behind = space_point("SELL", 1.1006) # resistance left behind
+
+    ok = buy_ahead == 2 and buy_behind == 10 and sell_ahead == 2 and sell_behind == 10
+    return ok, f"BUY ahead={buy_ahead}, behind={buy_behind}; SELL ahead={sell_ahead}, behind={sell_behind}"
+
+
+def test_setup_waits_for_the_m5_close() -> tuple[bool, str]:
+    """A trigger read from the forming M5 bar can disappear before the bar closes.
+
+    Real defect in 2.8.17: detect_setups took `last = snap.candles["M5"][-1]` without
+    asking whether that bar had closed, and took the entry geometry from the live
+    mid. The backtest only ever sees closed bars, so live and test also disagreed.
+    The same prices must give one sweep when the reclaim bar is closed, none while it
+    is still forming, and a trigger at the closed bar's close rather than the mid.
+    """
+    import signals as sig_mod
+
+    now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+
+    def sweeps(last_complete: bool, mid: float) -> list:
+        m5 = [_c(ts - (60 - i) * 300, 1.0995, 1.1000, 1.0990, 1.0994) for i in range(60)]
+        m5[-2] = _c(ts - 600, 1.0994, 1.0996, 1.0986, 1.0992)                             # sweep bar
+        m5[-1] = _c(ts - 300, 1.0992, 1.1002, 1.0990, 1.1000, complete=last_complete)     # reclaim bar
+        m15 = [_c(ts - (40 - i) * 900, 1.0992, 1.1004, 1.0988, 1.0995) for i in range(40)]
+        snap = _test_snap(m5, m15, now, mid=mid)
+        found = sig_mod.detect_setups(snap, _test_frames(m5, m15), [], 5.0, 35.0)
+        return [c for c in found if c.setup == "LIQUIDITY_SWEEP_MSS"]
+
+    closed = sweeps(True, 1.1000)
+    forming = sweeps(False, 1.1000)
+    moved = sweeps(True, 1.1009)   # closed bar at 1.1000, live mid already 9 pips higher
+
+    ok = (len(closed) == 1 and len(forming) == 0 and len(moved) == 1
+          and abs(moved[0].trigger - 1.1000) < 1e-9)
+    return ok, (f"closed={len(closed)}, forming={len(forming)}, "
+                f"trigger={moved[0].trigger if moved else None} при mid=1.1009")
+
+
+def test_breakout_retest_uses_the_edge_before_the_breakout() -> tuple[bool, str]:
+    """The M15 range must not include the breakout bar itself.
+
+    Real defect in 2.8.17: the retest was compared with f15.range_high/range_low, the
+    max/min of the last 40 closed M15 bars. The moment the breakout bar closes, that
+    extreme IS the breakout bar's own high, so a pullback to the broken edge could
+    never qualify, and a "retest" was only possible at the new high. Here the broken
+    edge is 1.1010, the breakout bar's own high is 1.1022, and the last closed M5 bar
+    taps 1.1010 and closes back at 1.1015: the setup must be found with the trigger on
+    1.1010. With no retest after the breakout bar, no fresh break may be offered off
+    the breakout bar's own high either.
+    """
+    import signals as sig_mod
+
+    now = datetime(2026, 11, 23, 11, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+
+    m15 = []
+    for i in range(40):  # 8-pip bars drifting through 1.0970-1.1010: ATR ≈ 11 pips, range 40 pips
+        base = 1.0970 + (i % 10) * 0.0004
+        m15.append(_c(ts - (41 - i) * 900, base + 0.0004, base + 0.0008, base, base + 0.0004))
+    m15.append(_c(ts - 900, 1.1004, 1.1022, 1.1002, 1.1018))  # breakout bar closes at `ts`
+
+    def breakouts(retest: bool) -> list:
+        # Price sits clearly above the 1.1014 edge (low 1.1020), so no bar touches it.
+        m5 = [_c(ts - (60 - i) * 300, 1.1022, 1.1027, 1.1020, 1.1024) for i in range(60)]
+        if retest:
+            m5[-1] = _c(ts - 300, 1.1020, 1.1021, 1.1008, 1.1016)  # taps 1.1014, closes above
+        snap = _test_snap(m5, m15, now)
+        found = sig_mod.detect_setups(snap, _test_frames(m5, m15), [], 5.0, 35.0)
+        return [c for c in found if c.setup == "BREAKOUT_RETEST"]
+
+    with_retest = breakouts(True)
+    no_retest = breakouts(False)
+    trig = with_retest[0].trigger if with_retest else None
+
+    ok = (len(with_retest) == 1 and with_retest[0].side == "BUY"
+          and trig is not None and abs(trig - 1.1014) < 1e-9
+          and len(no_retest) == 0)
+    return ok, (f"ретест: {len(with_retest)} сетап(ів), тригер {trig} (межа до пробою 1.1014, "
+                f"максимум свічки пробою 1.1022); без ретесту: {len(no_retest)}")
+
+
+def test_score_is_a_share_of_all_rule_points() -> tuple[bool, str]:
+    """The score must not be an inflated sum clamped at 100.
+
+    Real defect in 2.8.17: the ten parts add up to 115 points, the total was clamped
+    to 100, and a routine setup (aligned H4/H1, normal ATR, no spike, assumed spread,
+    no news) collected about 90 of them before any selective rule was checked, so the
+    87 floor filtered far less than it claimed. Now the score is earned/maximum:
+    100 means every rule was met. The same candidate is scored twice - once with a
+    level on the way to TP1 and once with a clear path.
+    """
+    import signals as sig_mod
+    from analysis import Swing
+    from config import DataCfg, Risk
+    from markettime import NewsRisk
+
+    parts = [
+        {"points": 25, "max": 25}, {"points": 15, "max": 15}, {"points": 8, "max": 20},
+        {"points": 10, "max": 10}, {"points": 10, "max": 10}, {"points": 10, "max": 10},
+        {"points": 5, "max": 5}, {"points": 10, "max": 10}, {"points": 5, "max": 5},
+        {"points": 5, "max": 5},
+    ]
+    scale_ok = (sum(p["max"] for p in parts) == 115
+                and sig_mod.normalized_score([{"points": m, "max": m} for m in (25, 15, 20, 10, 10, 10, 5, 10, 5, 5)]) == 100
+                and sig_mod.normalized_score(parts) == 90)   # 103/115 → 90, not a clamped 103
+
+    now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+    m5 = [_c(ts - (60 - i) * 300, 1.0995, 1.1000, 1.0990, 1.0998) for i in range(60)]
+    m15 = [_c(ts - (40 - i) * 900, 1.0992, 1.1004, 1.0988, 1.0998) for i in range(40)]
+    snap = _test_snap(m5, m15, now, mid=1.1000)
+    session = session_info(now)                      # Monday 10:00 UTC → PRIME
+    news = NewsRisk("NONE", "чисто")
+
+    def score_with(levels: list[float]) -> tuple[int, int]:
+        frames = _test_frames(m5, m15)
+        frames["H4"].structure = "bull"
+        frames["H1"].structure = "bull"
+        frames["M5"].structure = "bull"
+        frames["H1"].swings = [Swing(1, lv, "high") for lv in levels]
+        c = Candidate(side="BUY", setup="TREND_CONTINUATION", entry_low=1.0998, entry_high=1.1000,
+                      trigger=1.1000, stop=1.0990, tp1=1.1030, tp2=1.1050, tp3=None, rr=3.0,
+                      risk_pips=10.0, reward_pips=30.0, expected_hold_min=60, max_hold_min=240,
+                      context={}, why=[], cancel_rules=[], invalidations=[])
+        p = sig_mod.score_candidate(c, frames, snap, session, news, DataCfg())
+        return sig_mod.normalized_score(p), sum(x["max"] for x in p)
+
+    blocked, blocked_max = score_with([1.1012, 1.1030])   # one level on the way, one target beyond
+    clear, clear_max = score_with([1.1022, 1.1030])       # both targets beyond 60% of the room
+    risk = Risk()
+    # Routine conditions + an obstacle must fall below the floor; the same setup with a
+    # clear path must reach it. On the clamped scale both would have been >= 90.
+    ok = (scale_ok and blocked_max == 115 and clear_max == 115
+          and blocked < risk.min_score_ready <= clear)
+    return ok, (f"шкала 115 → 100: {scale_ok}; перешкода на шляху {blocked}/100, "
+                f"чистий шлях {clear}/100, поріг {risk.min_score_ready:g}")
+
+
 TESTS = [
     ("DST offsets (London/NY)", test_dst_offsets),
     ("Europe/Warsaw display", test_warsaw_display),
@@ -3510,6 +3708,10 @@ TESTS = [
     ("Status shows the trading limits", test_status_shows_the_trading_limits),
     ("Daily limit is three, not four", test_daily_limit_is_three_and_blocks_the_fourth),
     ("Ticker rendered as pair", test_pair_label),
+    ("Obstacle lies between entry and TP1", test_obstacle_must_lie_between_entry_and_tp1),
+    ("Setup waits for the M5 close", test_setup_waits_for_the_m5_close),
+    ("Breakout retest uses the pre-breakout edge", test_breakout_retest_uses_the_edge_before_the_breakout),
+    ("Score is a share of all rule points", test_score_is_a_share_of_all_rule_points),
 ]
 
 
