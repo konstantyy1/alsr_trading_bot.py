@@ -64,6 +64,15 @@ class Risk:
     # A 20,000-shuffle test put the chance of that being luck at 0.7%, and it held in
     # both halves of the month. Comma-separated names as shown by markettime.
     blocked_sessions: str = os.environ.get("BLOCKED_SESSIONS", "Asia")
+    # Setups switched off by name, comma-separated, e.g. "FVG_PULLBACK". Empty = all
+    # five setups are allowed. Measured on 154 trading days with the fixed 2.8.18
+    # engine (two independent halves, EUR/USDT 5m proxy, bot's own trade lifecycle):
+    # FVG_PULLBACK lost 7-9R in BOTH halves at every threshold 80-87, while
+    # BREAKOUT_RETEST made money in both. With "FVG_PULLBACK" blocked at
+    # MIN_SCORE_READY=77 the sample nearly doubled (97 signals vs 58) and went from
+    # +4.3R to +28.8R, positive in both halves (WR 50%, PF 1.7, max DD -6R).
+    # Names are matched case-insensitively against the setup keys in signals.SETUP_NAMES.
+    blocked_setups: str = os.environ.get("BLOCKED_SETUPS", "")
     # Position management, measured on 59 days and then re-tested on 30:
     #   TP1 10% further than the structural target: +0.132R per trade,
     #   5th percentile of the paired bootstrap +0.015 — real, not noise.

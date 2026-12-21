@@ -426,6 +426,53 @@ def test_weak_session_is_blocked() -> tuple[bool, str]:
     return ok, (f"Asia={blocked_asia}, London вільна={london_free}, verdict Asia={verdict.verdict}")
 
 
+def test_blocked_setups_are_dropped() -> tuple[bool, str]:
+    """A setup switched off by name must not produce a signal, others must stay.
+
+    Backtest on 154 trading days with the fixed 2.8.18 engine: FVG_PULLBACK lost 7-9R
+    in both halves at every threshold, while BREAKOUT_RETEST made money in both, so
+    BLOCKED_SETUPS switches a setup off by name. A retest of the 1.1014 edge is built
+    as in the breakout test: the BUY is found. With BREAKOUT_RETEST blocked the same
+    snapshot must not be scored at all; with a name that is NOT among the found setups
+    (FVG_PULLBACK) the full decision must be reached, so the filter cannot silently
+    swallow unrelated setups.
+    """
+    from config import DataCfg, Risk
+    from markettime import NewsRisk
+    from signals import evaluate
+
+    now = datetime(2026, 11, 23, 11, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+    m15 = []
+    for i in range(40):
+        base = 1.0970 + (i % 10) * 0.0004
+        m15.append(_c(ts - (41 - i) * 900, base + 0.0004, base + 0.0008, base, base + 0.0004))
+    m15.append(_c(ts - 900, 1.1004, 1.1022, 1.1002, 1.1018))
+    m5 = [_c(ts - (60 - i) * 300, 1.1022, 1.1027, 1.1020, 1.1024) for i in range(60)]
+    m5[-1] = _c(ts - 300, 1.1020, 1.1021, 1.1010, 1.1016)  # retest of the 1.1014 edge
+    snap = _test_snap(m5, m15, now)
+    frames = _test_frames(m5, m15)
+    session = session_info(now)
+    data_cfg = DataCfg()
+
+    def run(blocked: str):
+        risk = Risk(blocked_sessions="", blocked_setups=blocked,
+                    min_score_ready=0, min_score_ap_lus=100)
+        return evaluate(snap, frames, [], session, NewsRisk("NONE", "чисто"),
+                        open_count=0, signals_today=0, daily_r=0.0, risk=risk, data_cfg=data_cfg)
+
+    off = run("BREAKOUT_RETEST")
+    other = run("FVG_PULLBACK")
+    off_text = " ".join(off.details)
+    other_text = " ".join(other.details)
+    dropped = (off.verdict == "NO_TRADE" and "Вимкнені сетапи: BREAKOUT_RETEST" in off_text
+               and "Разом за правилами" not in off_text)
+    untouched = "Разом за правилами" in other_text and "Вимкнені сетапи" not in other_text
+    ok = dropped and untouched
+    return ok, (f"вимкнено BREAKOUT_RETEST: verdict {off.verdict}; "
+                f"вимкнено FVG_PULLBACK: сетап оцінено={untouched}")
+
+
 def test_break_even_turns_loss_into_scratch() -> tuple[bool, str]:
     """The break-even rule must exist and behave as measured.
 
@@ -3621,6 +3668,7 @@ TESTS = [
     ("Instant command replies (webhook)", test_webhook_gives_instant_replies),
     ("Stale webhook is repaired", test_stale_webhook_is_repaired),
     ("Weak session is blocked", test_weak_session_is_blocked),
+    ("Blocked setups are dropped", test_blocked_setups_are_dropped),
     ("Lifecycle: SL", test_lifecycle_sl),
     ("Lifecycle: TP1", test_lifecycle_tp1),
     ("Lifecycle: ambiguous candle → SL", test_lifecycle_ambiguous_candle),

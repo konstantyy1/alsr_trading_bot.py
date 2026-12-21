@@ -567,7 +567,16 @@ def evaluate(
         return stop("BLOCKED", "Волатильність надмірна (ATR M15 вище ліміту).")
 
     raw = detect_setups(snap, frames, levels, data_cfg.min_risk_pips, data_cfg.max_risk_pips)
+    blocked_setups = {s.strip().upper() for s in str(getattr(risk, "blocked_setups", "")).split(",") if s.strip()}
+    if blocked_setups and raw:
+        skipped = sorted({c.setup for c in raw if c.setup.upper() in blocked_setups})
+        if skipped:
+            details.append(f"Вимкнені сетапи: {', '.join(skipped)} (BLOCKED_SETUPS).")
+            raw = [c for c in raw if c.setup.upper() not in blocked_setups]
     if not raw:
+        if blocked_setups:
+            return stop("NO_TRADE", f"Жоден із активних сетапів не має підтвердження (вимкнено: "
+                                    f"{', '.join(sorted(blocked_setups))}).")
         return stop("NO_TRADE", "Жоден із п'яти сетапів не має підтвердження на M15/M5.")
 
     # Trade only with the higher-timeframe trend. Over 59 days of real bars, setups

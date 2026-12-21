@@ -124,6 +124,7 @@ def handle_command(store: Store, text: str) -> str:
             f"Одночасно: {ENV.risk.max_open_setups}",
             f"Денний ліміт збитку: {ENV.risk.daily_loss_limit_r}R",
             f"Поріг score: {ENV.risk.min_score_ready:g}",
+            f"Вимкнені сетапи: {ENV.risk.blocked_setups or '—'}",
             f"Скан: кожні ~{ENV.poll_interval_min} хв",
             f"Звіти в Telegram: {'увімкнено' if ENV.enable_briefings else 'вимкнено (тільки угоди)'}",
             _daily_status_line(store),

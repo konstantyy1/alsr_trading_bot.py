@@ -15,7 +15,7 @@ from lifecycle import OPEN_STATUSES, positions_summary
 from markettime import news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
-VERSION = "2.8.18"
+VERSION = "2.8.19"
 _started_at = datetime.now(timezone.utc)
 
 # A snapshot costs 4-5 upstream requests, so cache it briefly for the dashboard.
@@ -127,6 +127,7 @@ def status_payload(store: Store) -> dict:
             "risk_percent": ENV.risk.risk_percent,
             "daily_loss_limit_r": ENV.risk.daily_loss_limit_r,
             "min_score": ENV.risk.min_score_ready,
+            "blocked_setups": ENV.risk.blocked_setups,
             "min_rr": ENV.risk.min_rr,
         },
         "logs": [
