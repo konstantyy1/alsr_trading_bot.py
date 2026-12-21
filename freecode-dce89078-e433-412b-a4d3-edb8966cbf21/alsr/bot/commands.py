@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import notify
 from analysis import analyse, day_week_levels
-from config import ENV, PIP, chat_id, telegram_ready
+from config import ENV, PIP, SYMBOLS, chat_id, telegram_ready
 from datafeed import build_snapshot
 from lifecycle import entry_price_of, positions_summary
 from markettime import day_bounds, news_risk, session_info, utcnow, warsaw_str
@@ -119,6 +119,7 @@ def handle_command(store: Store, text: str) -> str:
             f"Запусків сьогодні: {state.get('runs_today', 0)}",
             "",
             "<b>Правила</b>",
+            f"Пари: {', '.join(notify._pair(s) for s in SYMBOLS)}",
             f"Ризик: {ENV.risk.risk_percent:.2f}% на угоду",
             f"Угод на день: {ENV.risk.max_signals_per_day}",
             f"Одночасно: {ENV.risk.max_open_setups}",

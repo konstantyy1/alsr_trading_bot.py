@@ -149,11 +149,17 @@ class ReferenceValidator:
     """Daily reference rate used only to spot a wildly wrong primary quote."""
 
     name = "open.er-api (добовий довідковий курс)"
-    url = "https://open.er-api.com/v6/latest/EUR"
+    base = "https://open.er-api.com/v6/latest"
 
     @staticmethod
-    def quote() -> Quote:
-        data = http_json(ReferenceValidator.url)
+    def quote(symbol: str = SYMBOL) -> Quote:
+        # The reference is quoted through USD: EURUSD=X -> .../latest/EUR -> rates.USD,
+        # GBPUSD=X -> .../latest/GBP -> rates.USD. A pair that does not end in USD has
+        # no reference here; the check is skipped and the quote stays trusted.
+        code = str(symbol or "").upper().split("=")[0]
+        if len(code) != 6 or not code.isalpha() or code[3:] != "USD":
+            raise FeedError("Довідковий курс для цієї пари не передбачено")
+        data = http_json(f"{ReferenceValidator.base}/{code[:3]}")
         rate = (data.get("rates") or {}).get("USD")
         if not rate:
             raise FeedError("Довідковий курс недоступний")
@@ -241,8 +247,8 @@ class Snapshot:
     generated_at: datetime
 
 
-def build_snapshot(limit: int = 1500) -> Snapshot:
-    feed = YahooFeed()
+def build_snapshot(limit: int = 1500, symbol: str = SYMBOL) -> Snapshot:
+    feed = YahooFeed(symbol=symbol)
     notes: list[str] = []
     now = int(time.time())
 
@@ -255,7 +261,7 @@ def build_snapshot(limit: int = 1500) -> Snapshot:
     validator: Quote | None = None
     deviation: float | None = None
     try:
-        validator = ReferenceValidator.quote()
+        validator = ReferenceValidator.quote(symbol)
         if quote:
             deviation = round(abs(quote.mid - validator.mid) / PIP, 1)
     except Exception as exc:  # noqa: BLE001

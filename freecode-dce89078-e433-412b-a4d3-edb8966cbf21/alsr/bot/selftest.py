@@ -3640,6 +3640,132 @@ def test_score_is_a_share_of_all_rule_points() -> tuple[bool, str]:
                 f"чистий шлях {clear}/100, поріг {risk.min_score_ready:g}")
 
 
+def test_signal_symbol_attribution() -> tuple[bool, str]:
+    """A stored signal belongs to its own ticker; rows without one fall back safely.
+
+    SYMBOLS is a comma-separated ticker list (empty or unset = the single SYMBOL).
+    Matching must be case-insensitive because Yahoo tickers are upper-case while old
+    rows or hand-made payloads may not be, and a row written before multi-pair
+    support (no symbol key) has to be attributed to the primary pair.
+    """
+    from config import SYMBOL, SYMBOLS
+    from scan import _sig_symbol
+
+    eur = {"symbol": "EURUSD=X"}
+    gbp = {"symbol": "gbpusd=x"}
+    old = {}
+    ok = (_sig_symbol(eur) == "EURUSD=X" and _sig_symbol(gbp) == "GBPUSD=X"
+          and _sig_symbol(old, "EURUSD=X") == "EURUSD=X"
+          and _sig_symbol(eur) != _sig_symbol(gbp)
+          and bool(SYMBOLS) and SYMBOLS[0] == (SYMBOLS[0] or "").upper()
+          and (SYMBOL in SYMBOLS))
+    return ok, (f"EUR={_sig_symbol(eur)}, GBP={_sig_symbol(gbp)}, "
+                f"без символу={_sig_symbol(old, 'EURUSD=X')}, SYMBOLS={SYMBOLS}")
+
+
+def test_reference_rate_follows_the_pair() -> tuple[bool, str]:
+    """The daily reference check must use the pair's own base currency.
+
+    It used to fetch .../latest/EUR and compare that rate with the primary quote.
+    GBP/USD near 1.25 against EUR/USD near 1.16 reads as a ~900 pip deviation, which
+    marks the data UNVERIFIED and blocks every GBP/USD signal.
+    """
+    import datafeed
+
+    seen: list[str] = []
+
+    def fake_json(url: str, params: dict | None = None, timeout: int = 15) -> dict:
+        seen.append(url)
+        return {"rates": {"USD": 1.25}, "time_last_update_unix": 1795000000}
+
+    saved = datafeed.http_json
+    datafeed.http_json = fake_json
+    refused = False
+    try:
+        gbp = datafeed.ReferenceValidator.quote("GBPUSD=X")
+        eur = datafeed.ReferenceValidator.quote("EURUSD=X")
+        try:
+            datafeed.ReferenceValidator.quote("USDJPY=X")
+        except datafeed.FeedError:
+            refused = True
+    finally:
+        datafeed.http_json = saved
+    ok = (gbp.mid == 1.25 and eur.mid == 1.25 and refused
+          and seen[0].endswith("/latest/GBP") and seen[1].endswith("/latest/EUR"))
+    return ok, f"urls={seen}; USDJPY без довідки={refused}"
+
+
+def test_scan_checks_each_pair_separately() -> tuple[bool, str]:
+    """SYMBOLS=EURUSD=X,GBPUSD=X: one scan builds both snapshots and keeps the
+    pairs' daily counters apart.
+
+    An open EUR/USD setup must not fill the GBP/USD slot, and each pair's decision
+    must see only its own trades today: otherwise the second pair could never trade
+    and the point (twice the trades, same risk per trade) is lost.
+    """
+    import dataclasses
+    import scan as _scan
+    import store as _store
+    from signals import Decision
+
+    now = datetime(2026, 11, 23, 11, 0, tzinfo=UTC)
+    ts = int(now.timestamp())
+    m15 = [_c(ts - (41 - i) * 900, 1.0970, 1.0980, 1.0965, 1.0975) for i in range(40)]
+    m5 = [_c(ts - (60 - i) * 300, 1.0975, 1.0980, 1.0970, 1.0976) for i in range(60)]
+    snaps = {"EURUSD=X": _test_snap(m5, m15, now, mid=1.16000),
+             "GBPUSD=X": _test_snap(m5, m15, now, mid=1.25000)}
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    store.save_signal(_signal(id="EUR-1", symbol="EURUSD=X", status="READY", best_r=0.0))
+
+    calls: list[dict] = []
+    advanced: list[str] = []
+
+    def fake_evaluate(snap, frames, levels, session, news, *, open_count, signals_today,
+                      daily_r, risk, data_cfg):
+        calls.append({"mid": snap.quote.mid, "open_count": open_count,
+                      "signals_today": signals_today})
+        return Decision(verdict="NO_TRADE", details=[f"перевірено {snap.quote.mid}"],
+                        candidate=None, session=session, news=news, summary={})
+
+    def fake_eval_sig(sig, m5b, now_=None, m15=None, h1=None):
+        advanced.append(sig["id"])
+        return {"event": None, "stop": sig["stop"], "moved": False, "best_r": 0.0,
+                "kind": None, "filled": None}
+
+    saved = (_scan.SYMBOLS, _scan.ENV, _scan.build_snapshot, _scan.evaluate,
+             _scan.evaluate_signal, _scan.utcnow)
+    _scan.SYMBOLS = ["EURUSD=X", "GBPUSD=X"]
+    _scan.ENV = dataclasses.replace(ENV, enable_news=False, enable_briefings=False,
+                                    enable_signals=False)
+    _scan.build_snapshot = lambda limit=1500, symbol="EURUSD=X": snaps[symbol]
+    _scan.evaluate = fake_evaluate
+    _scan.evaluate_signal = fake_eval_sig
+    _scan.utcnow = lambda: now
+    try:
+        res = _scan.run_scan(store, send=False)
+    finally:
+        (_scan.SYMBOLS, _scan.ENV, _scan.build_snapshot, _scan.evaluate,
+         _scan.evaluate_signal, _scan.utcnow) = saved
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    eur = [c for c in calls if c["mid"] == 1.16]
+    gbp = [c for c in calls if c["mid"] == 1.25]
+    ok = (len(calls) == 2 and len(eur) == 1 and len(gbp) == 1
+          and eur[0]["open_count"] == 1 and eur[0]["signals_today"] == 1
+          and gbp[0]["open_count"] == 0 and gbp[0]["signals_today"] == 0
+          and advanced == ["EUR-1"]
+          and any(d.startswith("GBP/USD: ") for d in res.details))
+    return ok, (f"викликів={len(calls)}, EUR open={eur[0]['open_count'] if eur else '?'}, "
+                f"GBP open={gbp[0]['open_count'] if gbp else '?'}, "
+                f"GBP торгів сьогодні={gbp[0]['signals_today'] if gbp else '?'}, "
+                f"оновлено={advanced}")
+
+
 TESTS = [
     ("DST offsets (London/NY)", test_dst_offsets),
     ("Europe/Warsaw display", test_warsaw_display),
@@ -3669,6 +3795,9 @@ TESTS = [
     ("Stale webhook is repaired", test_stale_webhook_is_repaired),
     ("Weak session is blocked", test_weak_session_is_blocked),
     ("Blocked setups are dropped", test_blocked_setups_are_dropped),
+    ("Signal symbol attribution", test_signal_symbol_attribution),
+    ("Reference rate follows the pair", test_reference_rate_follows_the_pair),
+    ("Scan checks each pair separately", test_scan_checks_each_pair_separately),
     ("Lifecycle: SL", test_lifecycle_sl),
     ("Lifecycle: TP1", test_lifecycle_tp1),
     ("Lifecycle: ambiguous candle → SL", test_lifecycle_ambiguous_candle),

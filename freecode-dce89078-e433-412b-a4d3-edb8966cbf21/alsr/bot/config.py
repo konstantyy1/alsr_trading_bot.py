@@ -9,6 +9,12 @@ LONDON_TZ = "Europe/London"
 NY_TZ = "America/New_York"
 
 SYMBOL = os.environ.get("SYMBOL", "EURUSD=X")
+# One service can scan several pairs at once. SYMBOLS is a comma-separated list of
+# Yahoo tickers (e.g. "EURUSD=X,GBPUSD=X"); empty or unset keeps the single SYMBOL.
+# Each pair is traded as its own stream: its own open-setup slot, daily signal
+# allowance and daily loss stop, so the pairs add trades without raising the risk of
+# any single trade. The combined risk of two open positions can be twice one risk.
+SYMBOLS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "").split(",") if s.strip()] or [SYMBOL]
 
 
 def _f(name: str, default: float) -> float:

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import notify
 from analysis import analyse, day_week_levels
-from config import ENV, PIP, SYMBOL, chat_id, telegram_ready
+from config import ENV, PIP, SYMBOL, SYMBOLS, chat_id, telegram_ready
 
 # Smallest stop move worth a Telegram message. A fifth of the median trade risk
 # (~6.8 pips), so the number follows the market instead of being a fixed pip guess.
@@ -58,7 +58,7 @@ CALENDAR_FAIL_BACKOFF_MIN = 90
 # The feed publishes one week ahead, so a gap this size means the week has ended
 # and nothing replaced it - the point where entry blocking becomes inevitable.
 CALENDAR_STALE_DAYS = 10
-from datafeed import Snapshot, build_snapshot
+from datafeed import Quality, Snapshot, build_snapshot
 from lifecycle import OPEN_STATUSES, apply, entry_price_of, evaluate_signal
 from markettime import day_bounds, news_risk, session_info, utcnow
 from signals import build_signal, evaluate
@@ -514,7 +514,22 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
     with _RUN_LOCK:
         _RUNNING.set()
         try:
-            snap = build_snapshot()
+            # Market data, one snapshot per scanned pair. A feed failure on one pair
+            # must not stop the other pair from being advanced and scanned.
+            symbols = list(SYMBOLS)
+            snaps: dict[str, Snapshot | None] = {}
+            for symbol in symbols:
+                try:
+                    snaps[symbol] = build_snapshot(symbol=symbol)
+                except Exception as exc:  # noqa: BLE001
+                    store.log("warn", "scan", f"{symbol}: дані не зібрано — {exc}")
+                    snaps[symbol] = None
+            snap = snaps.get(symbols[0])
+            if snap is None:
+                snap = Snapshot(quote=None, candles={},
+                                quality=Quality(ok=False, status="DATA UNAVAILABLE",
+                                                notes=["дані не зібрано"]),
+                                validator=None, generated_at=now)
             result.status = snap.quality.status
             frames = snapshot_frames(snap)
             session = session_info(now)
@@ -534,47 +549,9 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                 # ever queued them.
                 _ensure_messages(store, result)
 
-            # 1) Advance existing signals with real closed candles.
-            open_signals = store.list_signals(statuses=list(OPEN_STATUSES), limit=20)
-            for sig in open_signals:
-                state_now = evaluate_signal(sig, snap.candles.get("M5", []), now,
-                                            m15=snap.candles.get("M15"),
-                                            h1=snap.candles.get("H1"))
-                event = state_now["event"]
-                if event is None:
-                    _advance_open(sig, state_now, store, now, result, send)
-                    continue
-                updated = apply(sig, event, now)
-                updated["trail_stop"] = round(event["price"], 5)
-                updated["best_r"] = round(state_now["best_r"], 2)
-                store.save_signal(updated)
-                result.updates.append(updated["id"])
-                if send and telegram_ready(store):
-                    # A close that happened on the same bar as the fill must still say
-                    # the trade was opened: otherwise the owner gets "стоп" for a
-                    # position he was never told existed. Two messages, fill first.
-                    filled = state_now.get("filled")
-                    if filled and sig.get("status") == "READY":
-                        opened = {**sig,
-                                  "status": "ACTIVE",
-                                  "filled_at": datetime.fromtimestamp(
-                                      filled["ts"], tz=timezone.utc).isoformat(),
-                                  "trail_stop": round(filled["price"], 5),
-                                  "updated_at": now.isoformat()}
-                        outcome, err = _send_once(
-                            store, f"fill:{sig['id']}", "signal_update",
-                            notify.format_update(opened, notify.fill_note(opened)), sig["id"],
-                        )
-                        _tally(result, outcome, err)
-                    outcome, err = _send_once(
-                        store,
-                        f"update:{updated['id']}:{updated['status']}",
-                        "signal_update",
-                        notify.format_update(updated, event["note"]),
-                        updated["id"],
-                    )
-                    _tally(result, outcome, err)
-                store.log("info", "lifecycle", f"{updated['id']} → {updated['status']} ({event['note']})")
+            # 1) Advance existing signals with real closed candles of their own pair.
+            for symbol in symbols:
+                _advance_symbol(store, symbol, snaps.get(symbol), now, result, send)
 
             # 2) News + calendar.
             events: list[dict] = []
@@ -730,8 +707,9 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                             continue
                         px = None
                         try:
-                            if snap.quote is not None:
-                                px = round(float(snap.quote.mid), 5)
+                            sig_snap = snaps.get(_sig_symbol(sig, symbols[0]))
+                            if sig_snap is not None and sig_snap.quote is not None:
+                                px = round(float(sig_snap.quote.mid), 5)
                         except Exception:  # noqa: BLE001
                             px = None
                         if px is not None:
@@ -761,55 +739,21 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
                     )
                     _tally(result, outcome, err)
 
-            # 3) Decide.
-            todays = _today_signals(store, now)
-            daily_r = sum((s.get("r_result") or 0) for s in todays if s.get("resolved_at"))
+            # 3) Decide, and 4) emit a new signal - per pair, each with its own daily
+            # counters, so N pairs keep the same per-pair limits as a single-pair bot.
             levels = day_week_levels(snap.candles.get("H1", []), int(now.timestamp()))
-            open_now = store.list_signals(statuses=["READY", "ACTIVE", "TP1_HIT", "TP2_HIT"], limit=10)
-
-            decision = evaluate(
-                snap, frames, levels, session, risk,
-                open_count=len(open_now),
-                signals_today=len(todays),
-                daily_r=daily_r,
-                risk=ENV.risk,
-                data_cfg=ENV.data,
-            )
-            result.verdict = decision.verdict
-            # Keep what was already reported this cycle - a delivered card, a drained
-            # queue - instead of overwriting it with the decision's own notes.
-            result.details = list(result.details) + list(decision.details)
-
-            store.log_decision({
-                "at": now,
-                "verdict": decision.verdict,
-                "session": session.active,
-                "details": decision.details[:25],
-            })
-
-            # 4) Emit a new signal only when the engine produced an A/A+ READY setup.
-            if decision.verdict == "SIGNAL" and decision.candidate and ENV.enable_signals:
-                if store.state().get("paused"):
-                    result.details.append("Сигнали призупинено командою /pause.")
-                else:
-                    # A cancelled setup is not "open", so it is passed separately:
-                    # without it the bot re-issued the same idea minutes after
-                    # telling the owner it was off (106B -> A8E4 on 2026-11-25).
-                    dupe = _duplicate(decision.candidate, open_now,
-                                      store.list_signals(limit=60), now)
-                    if dupe:
-                        result.details.append(dupe)
-                    else:
-                        sig = build_signal(decision.candidate, snap, session, ENV.risk, now, SYMBOL, risk)
-                        store.save_signal(sig)          # persist BEFORE sending
-                        result.created.append(sig["id"])
-                        if send and telegram_ready(store):
-                            # Same key the delivery guard checks: one constant, so the
-                            # sender and the checker can never drift apart.
-                            outcome, err = _send_once(store, CARD_KEY.format(sid=sig["id"]),
-                                                      "signal_new", notify.format_signal(sig), sig["id"])
-                            _tally(result, outcome, err)
-                        store.log("info", "signal", f"Створено {sig['id']} {sig['side']} {sig['grade']} score={sig['score']}")
+            verdicts: list[str] = []
+            for symbol in symbols:
+                sym_snap = snaps.get(symbol)
+                if sym_snap is None:
+                    verdicts.append("BLOCKED")
+                    continue
+                verdicts.append(_scan_symbol(store, symbol, sym_snap, session, risk, now,
+                                             result, send, multi=len(symbols) > 1))
+            if len(symbols) > 1 and "SIGNAL" in verdicts:
+                result.verdict = "SIGNAL"
+            else:
+                result.verdict = verdicts[0] if verdicts else "NO_TRADE"
 
             # 5) Scheduled messages, then commands. Both are idempotent: each
             # notification is claimed by a date key and each command by update id.
@@ -831,6 +775,123 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             return result
         finally:
             _RUNNING.clear()
+
+
+def _sig_symbol(sig: dict, default: str | None = None) -> str:
+    """Ticker a stored signal belongs to. Rows written before SYMBOLS existed carry
+    the single SYMBOL; a row without one is attributed to the primary pair."""
+    return str(sig.get("symbol") or default or SYMBOL).upper()
+
+
+def _advance_symbol(store: Store, symbol: str, snap: Snapshot | None, now: datetime,
+                    result: ScanResult, send: bool) -> None:
+    """Advance every open signal of one pair with that pair's own closed candles."""
+    if snap is None:
+        return
+    open_signals = [s for s in store.list_signals(statuses=list(OPEN_STATUSES), limit=40)
+                    if _sig_symbol(s, symbol) == symbol]
+    for sig in open_signals:
+        state_now = evaluate_signal(sig, snap.candles.get("M5", []), now,
+                                    m15=snap.candles.get("M15"),
+                                    h1=snap.candles.get("H1"))
+        event = state_now["event"]
+        if event is None:
+            _advance_open(sig, state_now, store, now, result, send)
+            continue
+        updated = apply(sig, event, now)
+        updated["trail_stop"] = round(event["price"], 5)
+        updated["best_r"] = round(state_now["best_r"], 2)
+        store.save_signal(updated)
+        result.updates.append(updated["id"])
+        if send and telegram_ready(store):
+            # A close that happened on the same bar as the fill must still say the
+            # trade was opened: otherwise the owner gets "стоп" for a position he was
+            # never told existed. Two messages, fill first.
+            filled = state_now.get("filled")
+            if filled and sig.get("status") == "READY":
+                opened = {**sig,
+                          "status": "ACTIVE",
+                          "filled_at": datetime.fromtimestamp(
+                              filled["ts"], tz=timezone.utc).isoformat(),
+                          "trail_stop": round(filled["price"], 5),
+                          "updated_at": now.isoformat()}
+                outcome, err = _send_once(
+                    store, f"fill:{sig['id']}", "signal_update",
+                    notify.format_update(opened, notify.fill_note(opened)), sig["id"],
+                )
+                _tally(result, outcome, err)
+            outcome, err = _send_once(
+                store,
+                f"update:{updated['id']}:{updated['status']}",
+                "signal_update",
+                notify.format_update(updated, event["note"]),
+                updated["id"],
+            )
+            _tally(result, outcome, err)
+        store.log("info", "lifecycle", f"{updated['id']} → {updated['status']} ({event['note']})")
+
+
+def _scan_symbol(store: Store, symbol: str, snap: Snapshot, session, risk, now: datetime,
+                 result: ScanResult, send: bool, multi: bool = False) -> str:
+    """Decide for one pair and emit its signal. Returns that pair's verdict.
+
+    The daily counters (open setups, signals today, realised R today) and the
+    duplicate check are filtered to this pair, so each pair keeps the limits it had
+    as a single-pair bot: GBP/USD at 1.25 is not in the same price zone as EUR/USD at
+    1.16, and a GBP/USD setup must not spend a EUR/USD slot.
+    """
+    frames = snapshot_frames(snap)
+    prefix = f"{notify._pair(symbol)}: " if multi else ""
+    todays = [s for s in _today_signals(store, now) if _sig_symbol(s, symbol) == symbol]
+    daily_r = sum((s.get("r_result") or 0) for s in todays if s.get("resolved_at"))
+    levels = day_week_levels(snap.candles.get("H1", []), int(now.timestamp()))
+    open_now = [s for s in store.list_signals(statuses=["READY", "ACTIVE", "TP1_HIT", "TP2_HIT"], limit=20)
+                if _sig_symbol(s, symbol) == symbol]
+
+    decision = evaluate(
+        snap, frames, levels, session, risk,
+        open_count=len(open_now),
+        signals_today=len(todays),
+        daily_r=daily_r,
+        risk=ENV.risk,
+        data_cfg=ENV.data,
+    )
+    # Keep what was already reported this cycle - a delivered card, a drained queue -
+    # instead of overwriting it with the decision's own notes.
+    result.details = list(result.details) + [prefix + d for d in decision.details]
+
+    log_details = ([f"Пара: {notify._pair(symbol)}"] + list(decision.details)) if multi else decision.details
+    store.log_decision({
+        "at": now,
+        "verdict": decision.verdict,
+        "session": session.active,
+        "details": log_details[:25],
+    })
+
+    if decision.verdict == "SIGNAL" and decision.candidate and ENV.enable_signals:
+        if store.state().get("paused"):
+            result.details.append(prefix + "Сигнали призупинено командою /pause.")
+        else:
+            # A cancelled setup is not "open", so it is passed separately: without it
+            # the bot re-issued the same idea minutes after telling the owner it was
+            # off (106B -> A8E4 on 2026-11-25). Only this pair's history counts.
+            recent = [s for s in store.list_signals(limit=60 * max(len(SYMBOLS), 1))
+                      if _sig_symbol(s, symbol) == symbol]
+            dupe = _duplicate(decision.candidate, open_now, recent, now)
+            if dupe:
+                result.details.append(prefix + dupe)
+            else:
+                sig = build_signal(decision.candidate, snap, session, ENV.risk, now, symbol, risk)
+                store.save_signal(sig)          # persist BEFORE sending
+                result.created.append(sig["id"])
+                if send and telegram_ready(store):
+                    # Same key the delivery guard checks: one constant, so the sender
+                    # and the checker can never drift apart.
+                    outcome, err = _send_once(store, CARD_KEY.format(sid=sig["id"]),
+                                              "signal_new", notify.format_signal(sig), sig["id"])
+                    _tally(result, outcome, err)
+                store.log("info", "signal", f"Створено {sig['id']} {sig['side']} {sig['grade']} score={sig['score']}")
+    return decision.verdict
 
 
 def _quiet_for_minutes(store: Store, minutes: int, now: datetime | None = None) -> bool:

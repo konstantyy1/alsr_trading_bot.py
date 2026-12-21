@@ -24,7 +24,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import notify
-from config import ENV
+from config import ENV, SYMBOL, SYMBOLS
 from markettime import WAW, day_bounds
 
 KIND = "daily_status"
@@ -248,14 +248,17 @@ def format_status(f: dict) -> str:
                      f"черга {f['pending'] if f['pending'] is not None else '—'}")
 
     today = f["today"]
-    limit = max(int(ENV.risk.max_signals_per_day or 3), 1)
+    # Each scanned pair keeps its own daily allowance, so the day's total is the
+    # per-pair limit times the number of pairs.
+    limit = max(int(ENV.risk.max_signals_per_day or 3), 1) * max(len(SYMBOLS), 1)
     lines.append(f"Сигналів сьогодні: {today['issued']} із {limit}"
                  + (f" (без входу {today['cancelled']})" if today["cancelled"] else ""))
 
     for sig in f["active"]:
         side = "🟢 BUY" if sig.get("side") == "BUY" else "🔴 SELL"
         entry = scan_entry(sig)
-        lines.append(f"У роботі: {side} EUR/USD, вхід {entry}, стоп {notify._f5(sig.get('trail_stop') or sig.get('stop'))}")
+        pair = notify._pair(sig.get("symbol") or SYMBOL)
+        lines.append(f"У роботі: {side} {pair}, вхід {entry}, стоп {notify._f5(sig.get('trail_stop') or sig.get('stop'))}")
     if f["waiting"] and not f["active"]:
         lines.append(f"Чекає входу: {len(f['waiting'])} сетап(ів) — лімітка попереду")
     if not f["active"] and not f["waiting"]:
