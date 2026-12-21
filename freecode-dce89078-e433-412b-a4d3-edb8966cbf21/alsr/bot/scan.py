@@ -553,6 +553,23 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             for symbol in symbols:
                 _advance_symbol(store, symbol, snaps.get(symbol), now, result, send)
 
+            # 1b) Harmonic & Chart Patterns on M5 (EUR/USD): confirmed patterns only.
+            # Runs on the snapshot the ALSR scan already loaded; its own failure must
+            # never break the ALSR cycle.
+            harm_symbol = next((s for s in symbols if s.upper() == ENV.harmonic_symbol), None)
+            if harm_symbol and ENV.enable_harmonic and snaps.get(harm_symbol) is not None:
+                try:
+                    from harmonic import notify_confirmed
+
+                    notes = notify_confirmed(
+                        store, harm_symbol, snaps[harm_symbol], now, ENV.risk,
+                        send=send and telegram_ready(store),
+                        sender=lambda key, kind, text: _send_once(store, key, kind, text, at=now),
+                    )
+                    result.details.extend(notes)
+                except Exception as exc:  # noqa: BLE001
+                    store.log("warn", "harmonic", f"помилка: {exc}")
+
             # 2) News + calendar.
             events: list[dict] = []
             # Whether the release calendar could actually be read this cycle. Starts

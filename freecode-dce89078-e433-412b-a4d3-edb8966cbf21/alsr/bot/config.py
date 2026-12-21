@@ -175,6 +175,12 @@ class Env:
     # day; if the instance was asleep it arrives late instead of not at all.
     enable_daily_status: bool = os.environ.get("ENABLE_DAILY_STATUS", "true").lower() == "true"
     daily_status_hour: int = _i("DAILY_STATUS_HOUR", 9)
+    # Harmonic & Chart Patterns on M5 (EUR/USD): a port of the TradingView indicator
+    # "Harmonic & Chart Patterns [AI-AlgoCode]" that the owner watches. Separate from
+    # the ALSR setups - its cards are informational and never open a journal trade or
+    # spend a daily signal slot. Works only if the ticker is one of the scanned pairs.
+    enable_harmonic: bool = os.environ.get("ENABLE_HARMONIC", "true").lower() == "true"
+    harmonic_symbol: str = os.environ.get("HARMONIC_SYMBOL", "EURUSD=X").strip().upper()
     risk: Risk = field(default_factory=Risk)
     data: DataCfg = field(default_factory=DataCfg)
 

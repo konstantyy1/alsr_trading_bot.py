@@ -3766,6 +3766,210 @@ def test_scan_checks_each_pair_separately() -> tuple[bool, str]:
                 f"оновлено={advanced}")
 
 
+# ------------------------------------------------------- harmonic & chart patterns
+_BAT_PIVOTS = [1.0900, 1.0970, 1.0920, 1.0960, 1.0930, 1.0975,
+               1.0950, 1.1050, 1.1000, 1.1030, 1.0990, 1.1020]
+
+
+def _zz_candles(pivots=None, leg: int = 7, t0: int = 1766300000) -> list:
+    """M5 candles whose ZigZag (depth 5) turns at the given alternating prices."""
+    pivots = pivots or _BAT_PIVOTS
+    eps = 0.00005
+    out = []
+    t = t0
+    price = pivots[0]
+    for _ in range(leg):
+        out.append(Candle(t, price, price + eps, price - eps, price, 0.0, True))
+        t += 300
+    for a, b in zip(pivots, pivots[1:]):
+        for j in range(1, leg + 1):
+            v = round(a + (b - a) * j / leg, 5)
+            out.append(Candle(t, v, round(v + eps, 5), round(v - eps, 5), v, 0.0, True))
+            t += 300
+    return out
+
+
+def test_harmonic_bat_rules_and_plan() -> tuple[bool, str]:
+    """ZigZag + Bull Bat on synthetic M5 candles, and 'confirmed' only after the
+    next swing: the event appears on bar 79, never on an earlier cut of the feed.
+    Plan levels must match the indicator: SL = D - 0.13*AD, TP = D + 0.382/0.618*AD.
+    """
+    import harmonic as H
+
+    candles = _zz_candles()
+    events = H.scan_confirmed(candles)
+    early = H.scan_confirmed(candles[:79])
+    first = H.scan_confirmed(candles[:80])
+    ok = (len(candles) == 84 and len(events) == 1 and not early and len(first) == 1)
+    if events:
+        e = events[0]
+        ok = ok and (e.pid == 11 and e.name == "Bull Bat" and e.side == "BUY"
+                     and e.bar == 79 and e.hits and e.hits[0] == 11
+                     and abs(e.entry - 1.09895) < 5e-5
+                     and abs(e.stop - 1.09816) < 5e-5
+                     and abs(e.tp1 - 1.10128) < 5e-5
+                     and abs(e.tp2 - 1.10272) < 5e-5
+                     and abs(e.d_price - 1.09895) < 5e-5)
+        info = (f"{e.name} pid={e.pid} bar={e.bar} entry={e.entry:.5f} stop={e.stop:.5f} "
+                f"tp1={e.tp1:.5f} tp2={e.tp2:.5f}")
+    else:
+        info = "подій немає"
+    return ok, f"подій={len(events)}, до підтвердження={len(early)}, {info}"
+
+
+def test_harmonic_alert_card_and_once() -> tuple[bool, str]:
+    """A confirmed pattern produces one Telegram-style card, deduplicated by key,
+    and nothing is sent for a pattern that is already older than MAX_AGE_BARS."""
+    import dataclasses
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()
+    snap = type("Snap", (), {})()
+    snap.candles = {"M5": candles[:81]}
+    snap.quote = type("Q", (), {"mid": 1.10200})()
+
+    saved_min = H.MIN_BARS
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    sent: list[tuple[str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, text))
+        return "sent", None
+
+    H.MIN_BARS = 60
+    try:
+        now = datetime.now(timezone.utc)
+        n1 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True, sender=sender)
+        n2 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True, sender=sender)
+        stale = type("Snap2", (), {})()
+        stale.candles = {"M5": candles}
+        stale.quote = snap.quote
+        n3 = H.notify_confirmed(store, "EURUSD=X", stale, now, ENV.risk, send=True, sender=sender)
+    finally:
+        H.MIN_BARS = saved_min
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    text = sent[0][1] if sent else ""
+    key = sent[0][0] if sent else ""
+    ok = (len(n1) == 1 and not n2 and not n3 and len(sent) == 1
+          and key.startswith("harmonic:EURUSD=X:11:")
+          and all(part in text for part in (
+              "EUR/USD", "Bull Bat", "1.09895", "1.09816", "1.10128", "1.10272",
+              "+2.9R", "+4.8R", "0.44", "не входить")) )
+    return ok, f"перший={len(n1)}, повтор={len(n2)}, старе={len(n3)}, надіслано={len(sent)}, key={key}"
+
+
+def _mirror(candles, m: float = 1.10) -> list:
+    """Mirror candles around `m`: highs and lows swap, so a Bull setup becomes the
+    same setup as a Bear one (Bear Bat instead of Bull Bat)."""
+    out = []
+    for c in candles:
+        v = round(2 * m - c.c, 5)
+        out.append(Candle(c.t, v, round(2 * m - c.l, 5), round(2 * m - c.h, 5), v,
+                          0.0, c.complete))
+    return out
+
+
+def test_harmonic_alert_fires_on_live_candle() -> tuple[bool, str]:
+    """Confirmation is reported on the next scan while the confirming M5 candle is
+    still forming, not after its close. The alert is still the same single card when
+    the replay runs again after the candle closes. A bearish live confirmation is
+    dropped if that same candle has already climbed back above point D - at its
+    close the ZigZag would keep only the high pivot and the confirmation would
+    vanish with the low pivot.
+    """
+    import dataclasses
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()
+    closed = candles[:79]                     # bars 0..78, pattern not confirmed yet
+    live_bar = candles[79]                    # bar 79 confirms: Bull Bat (BUY)
+    if H.scan_confirmed(closed):
+        return False, "фігура не має підтверджуватись до бару 79"
+
+    # Mirror image: Bear Bat (SELL), D = swing high 1.10105 at bar 76.
+    bear = _mirror(candles)
+    bear_live = dataclasses.replace(bear[79], complete=False)
+    bear_above = dataclasses.replace(bear_live, h=1.10150)     # above D
+    bear_ok = H.scan_confirmed(bear[:79] + [bear_live])
+    if not (len(bear_ok) == 1 and bear_ok[0].side == "SELL" and bear_ok[0].bar == 79
+            and abs(bear_ok[0].d_price - 1.10105) < 5e-5):
+        return False, f"дзеркальна фігура не збіглась: {[(e.name, e.side, e.bar) for e in bear_ok]}"
+
+    saved_min = H.MIN_BARS
+    H.MIN_BARS = 60
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    sent: list[tuple[str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, text))
+        return "sent", None
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = type("Q", (), {"mid": 1.10030})()
+        return s
+
+    try:
+        now = datetime.now(timezone.utc)
+        forming = dataclasses.replace(live_bar, complete=False)
+        dip = dataclasses.replace(forming, l=1.09800)   # live low below D: BUY still valid
+        n_early = H.notify_confirmed(store, "EURUSD=X", snap_with(closed), now,
+                                     ENV.risk, send=True, sender=sender)
+        # Bearish live confirmations on their own store: below D goes out, above D not.
+        bear_db = tempfile.mktemp(suffix=".db")
+        bear_store = _store.Store(sqlite_path=bear_db)
+        sent_bear: list[tuple[str, str]] = []
+
+        def bear_sender(key, kind, text):
+            if not bear_store.claim_message(key, kind, None):
+                return "skipped", None
+            sent_bear.append((key, text))
+            return "sent", None
+
+        n_bear_above = H.notify_confirmed(bear_store, "EURUSD=X",
+                                          snap_with(bear[:79] + [bear_above]), now,
+                                          ENV.risk, send=True, sender=bear_sender)
+        n_bear = H.notify_confirmed(bear_store, "EURUSD=X",
+                                    snap_with(bear[:79] + [bear_live]), now,
+                                    ENV.risk, send=True, sender=bear_sender)
+        # Bullish: a live dip below D does not cancel it; one card in total.
+        n_dip = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [dip]), now,
+                                   ENV.risk, send=True, sender=sender)
+        n_live = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [forming]), now,
+                                    ENV.risk, send=True, sender=sender)
+        n_closed = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [live_bar]), now,
+                                      ENV.risk, send=True, sender=sender)
+    finally:
+        H.MIN_BARS = saved_min
+        for path in (db, bear_db):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    ok = (not n_early and len(n_dip) == 1 and not n_live and not n_closed and len(sent) == 1
+          and sent[0][0].startswith("harmonic:EURUSD=X:11:") and "Bull Bat" in sent[0][1]
+          and not n_bear_above and len(n_bear) == 1 and len(sent_bear) == 1
+          and "Bear Bat" in sent_bear[0][1])
+    return ok, (f"до підтвердження={len(n_early)}, жива BUY={len(n_dip)}, "
+                f"повтор={len(n_live)}, після закриття={len(n_closed)}, "
+                f"надіслано BUY={len(sent)}, SELL вище D={len(n_bear_above)}, "
+                f"SELL жива={len(n_bear)}")
+
+
 TESTS = [
     ("DST offsets (London/NY)", test_dst_offsets),
     ("Europe/Warsaw display", test_warsaw_display),
@@ -3798,6 +4002,9 @@ TESTS = [
     ("Signal symbol attribution", test_signal_symbol_attribution),
     ("Reference rate follows the pair", test_reference_rate_follows_the_pair),
     ("Scan checks each pair separately", test_scan_checks_each_pair_separately),
+    ("Harmonic Bat rules and trade plan", test_harmonic_bat_rules_and_plan),
+    ("Harmonic alert card is sent once", test_harmonic_alert_card_and_once),
+    ("Harmonic alert fires on the live candle", test_harmonic_alert_fires_on_live_candle),
     ("Lifecycle: SL", test_lifecycle_sl),
     ("Lifecycle: TP1", test_lifecycle_tp1),
     ("Lifecycle: ambiguous candle → SL", test_lifecycle_ambiguous_candle),
