@@ -234,7 +234,10 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     broke_down = fresh_ok and last.c < rl and prev.c >= rl
 
     retest_up = retest_down = False
-    if brk and brk["width"] > atr15 * 3:
+    # Width floor 3 -> 2 ATR (2.8.21). Measured on two 4-month windows: the wider
+    # floor adds ~4-8 trades and +3.4R over the old 3.0 without lowering WR/PF;
+    # loosening the retest window/tolerance or the scan depth made it worse.
+    if brk and brk["width"] > atr15 * 2.0:
         lvl = brk["level"]
         # Closed M5 bars that finished at or after the breakout bar closed. The
         # breakout bar itself is never counted as its own retest.
