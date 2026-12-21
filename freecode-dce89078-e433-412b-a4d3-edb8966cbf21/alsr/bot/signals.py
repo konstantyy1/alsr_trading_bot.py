@@ -237,15 +237,20 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     # Width floor 3 -> 2 ATR (2.8.21). Measured on two 4-month windows: the wider
     # floor adds ~4-8 trades and +3.4R over the old 3.0 without lowering WR/PF;
     # loosening the retest window/tolerance or the scan depth made it worse.
+    # Retest tolerance: the retest must reach within 0.5 pip of the level (2.8.22).
+    # The old 0.02% band (~2.2 pips) let shallow touches through; the tighter band
+    # measured +1.8R total, higher WR/PF and a shallower drawdown on the strong
+    # window; below 0.5 pip the trades are identical, so 0.5 is the actual bound.
     if brk and brk["width"] > atr15 * 2.0:
         lvl = brk["level"]
+        tol = 0.5 * 0.0001
         # Closed M5 bars that finished at or after the breakout bar closed. The
         # breakout bar itself is never counted as its own retest.
         after = [c for c in m5 if c.t + 300 >= brk["break_t"]][-3:]
         if brk["side"] == "BUY":
-            retest_up = last.c > lvl and any(c.l <= lvl * 1.0002 and c.c > lvl for c in after)
+            retest_up = last.c > lvl and any(c.l <= lvl + tol and c.c > lvl for c in after)
         else:
-            retest_down = last.c < lvl and any(c.h >= lvl * 0.9998 and c.c < lvl for c in after)
+            retest_down = last.c < lvl and any(c.h >= lvl - tol and c.c < lvl for c in after)
 
     up_level = brk["level"] if retest_up else rh
     if (broke_up or retest_up) and up_level and f1.structure != "bear":
