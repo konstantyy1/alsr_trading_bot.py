@@ -553,18 +553,34 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             for symbol in symbols:
                 _advance_symbol(store, symbol, snaps.get(symbol), now, result, send)
 
-            # 1b) Harmonic & Chart Patterns on M5 (EUR/USD): confirmed patterns only.
-            # Runs on the snapshot the ALSR scan already loaded; its own failure must
-            # never break the ALSR cycle.
+            # 1b) Harmonic & Chart Patterns on M5 (EUR/USD): closed-bar confirmed
+            # patterns only. Runs on the snapshot the ALSR scan already loaded; its
+            # own failure must never break the ALSR cycle.
+            #
+            # 2.8.28: the first tracked harmonic trade is advanced BEFORE any new card
+            # is considered. While it is open (ACTIVE or TP1_HIT) no new harmonic card
+            # is sent on that pair - one trade at a time, like ALSR - and the updates
+            # (TP1, close) come from the saved state, so a missed scan does not lose them.
             harm_symbol = next((s for s in symbols if s.upper() == ENV.harmonic_symbol), None)
             if harm_symbol and ENV.enable_harmonic and snaps.get(harm_symbol) is not None:
                 try:
-                    from harmonic import notify_confirmed
+                    import harmonic as _harmonic
 
-                    notes = notify_confirmed(
-                        store, harm_symbol, snaps[harm_symbol], now, ENV.risk,
-                        send=send and telegram_ready(store),
-                        sender=lambda key, kind, text: _send_once(store, key, kind, text, at=now),
+                    harm_snap = snaps[harm_symbol]
+                    harm_send = send and telegram_ready(store)
+                    harm_sender = lambda key, kind, text: _send_once(store, key, kind, text, at=now)
+                    result.details.extend(_harmonic.advance_open(
+                        store, harm_symbol, harm_snap, now,
+                        send=harm_send, sender=harm_sender))
+                    notes = _harmonic.notify_confirmed(
+                        store, harm_symbol, harm_snap, now, ENV.risk,
+                        send=harm_send,
+                        sender=harm_sender,
+                        frames=snapshot_frames(harm_snap),
+                        trend_tfs=ENV.harmonic_trend_tfs.split(","),
+                        require_trend=ENV.harmonic_trend,
+                        open_trade=_harmonic.open_trade_for(store, harm_symbol),
+                        patterns=ENV.harmonic_patterns.split(","),
                     )
                     result.details.extend(notes)
                 except Exception as exc:  # noqa: BLE001

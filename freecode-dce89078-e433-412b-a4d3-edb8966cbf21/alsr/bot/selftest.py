@@ -3817,10 +3817,16 @@ def test_harmonic_bat_rules_and_plan() -> tuple[bool, str]:
     return ok, f"подій={len(events)}, до підтвердження={len(early)}, {info}"
 
 
+def _trend_frames(h4: str = "bull", h1: str = "bull") -> dict:
+    """Fake higher-timeframe frames for the harmonic trend filter."""
+    from analysis import Frame
+
+    return {"H4": Frame(tf="H4", structure=h4), "H1": Frame(tf="H1", structure=h1)}
+
+
 def test_harmonic_alert_card_and_once() -> tuple[bool, str]:
     """A confirmed pattern produces one Telegram-style card, deduplicated by key,
     and nothing is sent for a pattern that is already older than MAX_AGE_BARS."""
-    import dataclasses
     import harmonic as H
     import store as _store
 
@@ -3828,6 +3834,7 @@ def test_harmonic_alert_card_and_once() -> tuple[bool, str]:
     snap = type("Snap", (), {})()
     snap.candles = {"M5": candles[:81]}
     snap.quote = type("Q", (), {"mid": 1.10200})()
+    trend = _trend_frames("bull", "bull")
 
     saved_min = H.MIN_BARS
     db = tempfile.mktemp(suffix=".db")
@@ -3843,12 +3850,15 @@ def test_harmonic_alert_card_and_once() -> tuple[bool, str]:
     H.MIN_BARS = 60
     try:
         now = datetime.now(timezone.utc)
-        n1 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True, sender=sender)
-        n2 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True, sender=sender)
+        n1 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True,
+                                sender=sender, frames=trend)
+        n2 = H.notify_confirmed(store, "EURUSD=X", snap, now, ENV.risk, send=True,
+                                sender=sender, frames=trend)
         stale = type("Snap2", (), {})()
         stale.candles = {"M5": candles}
         stale.quote = snap.quote
-        n3 = H.notify_confirmed(store, "EURUSD=X", stale, now, ENV.risk, send=True, sender=sender)
+        n3 = H.notify_confirmed(store, "EURUSD=X", stale, now, ENV.risk, send=True,
+                                sender=sender, frames=trend)
     finally:
         H.MIN_BARS = saved_min
         try:
@@ -3858,12 +3868,55 @@ def test_harmonic_alert_card_and_once() -> tuple[bool, str]:
 
     text = sent[0][1] if sent else ""
     key = sent[0][0] if sent else ""
+    evs_now = H.scan_confirmed(candles[:81])
+    plan = H.trade_plan(evs_now[0], 1.10200) if evs_now else {}
     ok = (len(n1) == 1 and not n2 and not n3 and len(sent) == 1
           and key.startswith("harmonic:EURUSD=X:11:")
           and all(part in text for part in (
-              "EUR/USD", "Bull Bat", "1.09895", "1.09816", "1.10128", "1.10272",
-              "+2.9R", "+4.8R", "0.44", "не входить")) )
+              "EUR/USD", "Bull Bat", "Вхід по ринку ≈ 1.10200",
+              f"Стоп <b>{plan['stop']:.5f}</b>", f"TP1 <b>{plan['tp1']:.5f}</b>",
+              "(−7.9 pips)", "+1.5R", "закрити половину", "беззбиток", "48 год",
+              "0.44", "D 1.09895", "не входить", "Тренд: H4 бичачий, H1 бичачий")) )
     return ok, f"перший={len(n1)}, повтор={len(n2)}, старе={len(n3)}, надіслано={len(sent)}, key={key}"
+
+
+def test_harmonic_trade_plan() -> tuple[bool, str]:
+    """Card plan: market entry at confirmation, stop = max(indicator stop, 6 pips),
+    TP1 = 1.5R. A tiny indicator stop is widened to the floor, a stop above the floor
+    is kept, SELL mirrors the levels and the default entry is the confirming close.
+    """
+    from dataclasses import replace
+
+    import harmonic as H
+
+    candles = _zz_candles()
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    want = abs(ev.entry - ev.stop) / H.PIP              # indicator stop of the test Bat (~7.93)
+    s = want * H.PIP
+    wide = H.trade_plan(ev, 1.10200)                  # stop above the floor: kept
+    tiny = replace(ev, stop=ev.entry - 0.0002)        # 2-pip stop -> floor 6
+    p_tiny = H.trade_plan(tiny, 1.10000)
+    sell = replace(ev, side="SELL", stop=ev.entry + 0.0005)   # 5 pips -> floor 6
+    p_sell = H.trade_plan(sell, 1.10000)
+    default_entry = H.trade_plan(tiny)
+    ok = (want > H.MIN_STOP_PIPS
+          and abs(wide["risk_pips"] - want) < 1e-9
+          and abs(wide["r1"] - H.TP1_R) < 1e-9
+          and abs(wide["stop"] - (1.10200 - s)) < 1e-9
+          and abs(wide["tp1"] - (1.10200 + H.TP1_R * s)) < 1e-9
+          and abs(p_tiny["risk_pips"] - H.MIN_STOP_PIPS) < 1e-9
+          and abs(p_tiny["stop"] - (1.10000 - 0.0006)) < 1e-7
+          and abs(p_tiny["tp1"] - (1.10000 + 0.0009)) < 1e-7
+          and abs(p_sell["risk_pips"] - H.MIN_STOP_PIPS) < 1e-9
+          and abs(p_sell["stop"] - (1.10000 + 0.0006)) < 1e-7
+          and abs(p_sell["tp1"] - (1.10000 - 0.0009)) < 1e-7
+          and abs(default_entry["entry"] - ev.price) < 1e-9)
+    return ok, (f"стоп={wide['risk_pips']} pips, малий стоп→{p_tiny['risk_pips']} pips "
+                f"(stop {p_tiny['stop']:.5f}, tp1 {p_tiny['tp1']:.5f}), "
+                f"SELL stop {p_sell['stop']:.5f} tp1 {p_sell['tp1']:.5f}")
 
 
 def _mirror(candles, m: float = 1.10) -> list:
@@ -3877,13 +3930,13 @@ def _mirror(candles, m: float = 1.10) -> list:
     return out
 
 
-def test_harmonic_alert_fires_on_live_candle() -> tuple[bool, str]:
-    """Confirmation is reported on the next scan while the confirming M5 candle is
-    still forming, not after its close. The alert is still the same single card when
-    the replay runs again after the candle closes. A bearish live confirmation is
-    dropped if that same candle has already climbed back above point D - at its
-    close the ZigZag would keep only the high pivot and the confirmation would
-    vanish with the low pivot.
+def test_harmonic_alert_waits_for_closed_bar() -> tuple[bool, str]:
+    """Confirmation is reported only when the confirming M5 candle has CLOSED (2.8.28).
+
+    Before, the forming candle produced a "confirmed" card at once and the next
+    closed-bar replay could contradict it and repeat it (the two AB=CD cards the
+    owner saw 40 minutes apart). A forming candle must now send nothing for both
+    sides; the closed bar sends exactly one card, and a replay sends none.
     """
     import dataclasses
     import harmonic as H
@@ -3894,15 +3947,7 @@ def test_harmonic_alert_fires_on_live_candle() -> tuple[bool, str]:
     live_bar = candles[79]                    # bar 79 confirms: Bull Bat (BUY)
     if H.scan_confirmed(closed):
         return False, "фігура не має підтверджуватись до бару 79"
-
-    # Mirror image: Bear Bat (SELL), D = swing high 1.10105 at bar 76.
-    bear = _mirror(candles)
-    bear_live = dataclasses.replace(bear[79], complete=False)
-    bear_above = dataclasses.replace(bear_live, h=1.10150)     # above D
-    bear_ok = H.scan_confirmed(bear[:79] + [bear_live])
-    if not (len(bear_ok) == 1 and bear_ok[0].side == "SELL" and bear_ok[0].bar == 79
-            and abs(bear_ok[0].d_price - 1.10105) < 5e-5):
-        return False, f"дзеркальна фігура не збіглась: {[(e.name, e.side, e.bar) for e in bear_ok]}"
+    bear = _mirror(candles)                   # Bear Bat (SELL), confirmed on bar 79
 
     saved_min = H.MIN_BARS
     H.MIN_BARS = 60
@@ -3924,50 +3969,503 @@ def test_harmonic_alert_fires_on_live_candle() -> tuple[bool, str]:
 
     try:
         now = datetime.now(timezone.utc)
-        forming = dataclasses.replace(live_bar, complete=False)
-        dip = dataclasses.replace(forming, l=1.09800)   # live low below D: BUY still valid
-        n_early = H.notify_confirmed(store, "EURUSD=X", snap_with(closed), now,
-                                     ENV.risk, send=True, sender=sender)
-        # Bearish live confirmations on their own store: below D goes out, above D not.
-        bear_db = tempfile.mktemp(suffix=".db")
-        bear_store = _store.Store(sqlite_path=bear_db)
-        sent_bear: list[tuple[str, str]] = []
-
-        def bear_sender(key, kind, text):
-            if not bear_store.claim_message(key, kind, None):
-                return "skipped", None
-            sent_bear.append((key, text))
-            return "sent", None
-
-        n_bear_above = H.notify_confirmed(bear_store, "EURUSD=X",
-                                          snap_with(bear[:79] + [bear_above]), now,
-                                          ENV.risk, send=True, sender=bear_sender)
-        n_bear = H.notify_confirmed(bear_store, "EURUSD=X",
-                                    snap_with(bear[:79] + [bear_live]), now,
-                                    ENV.risk, send=True, sender=bear_sender)
-        # Bullish: a live dip below D does not cancel it; one card in total.
-        n_dip = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [dip]), now,
-                                   ENV.risk, send=True, sender=sender)
-        n_live = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [forming]), now,
-                                    ENV.risk, send=True, sender=sender)
-        n_closed = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [live_bar]), now,
-                                      ENV.risk, send=True, sender=sender)
+        bull = _trend_frames("bull", "bull")
+        bear_trend = _trend_frames("bear", "bear")
+        forming_buy = dataclasses.replace(live_bar, complete=False)
+        forming_sell = dataclasses.replace(bear[79], complete=False)
+        n_early = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [forming_buy]), now,
+                                     ENV.risk, send=True, sender=sender, frames=bull)
+        n_early_sell = H.notify_confirmed(store, "EURUSD=X", snap_with(bear[:79] + [forming_sell]),
+                                          now, ENV.risk, send=True, sender=sender,
+                                          frames=bear_trend)
+        early_sent = len(sent)
+        n_buy = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [live_bar]), now,
+                                   ENV.risk, send=True, sender=sender, frames=bull)
+        n_buy_again = H.notify_confirmed(store, "EURUSD=X", snap_with(closed + [live_bar]), now,
+                                         ENV.risk, send=True, sender=sender, frames=bull)
+        n_sell = H.notify_confirmed(store, "EURUSD=X", snap_with(bear[:79] + [bear[79]]), now,
+                                    ENV.risk, send=True, sender=sender, frames=bear_trend)
     finally:
         H.MIN_BARS = saved_min
-        for path in (db, bear_db):
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    ok = (not n_early and not n_early_sell and early_sent == 0 and len(n_buy) == 1
+          and not n_buy_again and len(n_sell) == 1 and len(sent) == 2
+          and sent[0][0].startswith("harmonic:EURUSD=X:11:") and "Bull Bat" in sent[0][1]
+          and sent[1][0].startswith("harmonic:EURUSD=X:0:") and "Bear Bat" in sent[1][1])
+    return ok, (f"жива BUY={len(n_early)}, жива SELL={len(n_early_sell)}, "
+                f"надіслано на живій={early_sent}, після закриття BUY={len(n_buy)}, "
+                f"повтор={len(n_buy_again)}, SELL={len(n_sell)}, всього={len(sent)}")
+
+
+def test_harmonic_trade_lifecycle() -> tuple[bool, str]:
+    """A tracked harmonic trade is led like an ALSR trade.
+
+    Stop first (-1.00R), TP1 closes half and moves the stop to break-even, the rest
+    closes at break-even (+0.75R gross, spread paid on the win) or after 48 hours.
+    Only closed bars after the confirming bar act; a stop and TP1 in the same bar is
+    a stop. Updates are derived from saved state and sent exactly once.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    p = H.trade_plan(ev, 1.10200)
+    opened = datetime.fromtimestamp(ev.at + H.BAR_SEC, tz=timezone.utc)
+    tr = H.new_trade("EURUSD=X", ev, p, opened, spread_pips=1.2, entry=1.10200)
+
+    t0 = tr["bar_after"]
+    entry, stop, tp1 = p["entry"], p["stop"], p["tp1"]
+    risk = abs(entry - stop)
+
+    def bar(dt, o, h, l, c, complete=True):
+        return _c(t0 + dt, o, h, l, c, complete)
+
+    # (1) stop first -> closed at -1.00R
+    sl = H.advance_trade(tr, [bar(0, 1.1019, 1.1020, stop - 0.0002, 1.1012)],
+                         opened + timedelta(minutes=10))
+    # (2) the confirming bar itself and an incomplete bar cannot act
+    before = H.advance_trade(tr, [_c(t0 - H.BAR_SEC, 1.1020, 1.1021, stop - 0.0002, 1.1010)], opened)
+    forming = H.advance_trade(tr, [bar(0, 1.1020, tp1 + 0.0002, stop - 0.0002, 1.1020,
+                                       complete=False)], opened)
+    # (3) stop and TP1 in the same bar -> stop wins
+    both = H.advance_trade(tr, [bar(0, 1.1020, tp1 + 0.0002, stop - 0.0002, 1.1020)],
+                           opened + timedelta(minutes=10))
+    # (4) TP1 hit, the next bar returns to entry -> break-even
+    tp_bar = bar(0, 1.1021, tp1 + 0.0002, 1.10205, 1.1030)
+    tp1_hit = H.advance_trade(tr, [tp_bar], opened + timedelta(minutes=10))
+    be_bar = bar(300, 1.1030, 1.1031, 1.1019, 1.1020)
+    be_done = H.advance_trade(tp1_hit, [tp_bar, be_bar], opened + timedelta(minutes=20))
+    # (5) TP1 and the return to entry in one bar -> break-even at once
+    be_same = H.advance_trade(tr, [bar(0, 1.1020, tp1 + 0.0002, 1.1015, 1.1020)],
+                              opened + timedelta(minutes=10))
+    # (6) TP1 then 48h -> closed at the last close before the limit
+    time_done = H.advance_trade(tp1_hit, [tp_bar], opened + timedelta(hours=48, minutes=1))
+    # (7) no TP1, 48h -> only the runner result
+    drift = bar(0, 1.1020, 1.1021, 1.10195, 1.10205)
+    time_plain = H.advance_trade(tr, [drift], opened + timedelta(hours=48, minutes=1))
+
+    want_runner = (tp_bar.c - entry) / risk
+    want_time_gross = 0.5 * H.TP1_R + 0.5 * want_runner
+    want_be_net = H.net_result(0.5 * H.TP1_R, 1.2, p["risk_pips"])
+    want_plain_runner = (drift.c - entry) / risk
+
+    # (8) messages from saved state, sent once, nothing repeated on the next scan
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    store.save_harmonic_trade(tr)
+    sent: list[tuple[str, str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, kind, text))
+        return "sent", None
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = None
+        return s
+
+    try:
+        n1 = H.advance_open(store, "EURUSD=X", snap_with([tp_bar]),
+                            opened + timedelta(minutes=10), send=True, sender=sender)
+        n2 = H.advance_open(store, "EURUSD=X", snap_with([tp_bar]),
+                            opened + timedelta(minutes=12), send=True, sender=sender)
+        saved_tp1 = store.get_harmonic_trade(tr["id"])
+        n3 = H.advance_open(store, "EURUSD=X", snap_with([tp_bar, be_bar]),
+                            opened + timedelta(minutes=20), send=True, sender=sender)
+        n4 = H.advance_open(store, "EURUSD=X", snap_with([tp_bar, be_bar]),
+                            opened + timedelta(minutes=22), send=True, sender=sender)
+        final = store.get_harmonic_trade(tr["id"])
+        sm = H.summary(store.list_harmonic_trades(limit=10))
+    finally:
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    tp_txt = sent[0][2] if len(sent) > 0 else ""
+    cl_txt = sent[1][2] if len(sent) > 1 else ""
+    ok = (sl["status"] == "CLOSED" and sl["exit_kind"] == "SL" and sl["r_result"] == -1.0
+          and not sl["half_done"]
+          and before["status"] == "ACTIVE" and forming["status"] == "ACTIVE"
+          and both["exit_kind"] == "SL" and not both["half_done"]
+          and tp1_hit["status"] == "TP1_HIT" and tp1_hit["half_done"] and tp1_hit["r_result"] is None
+          and abs(tp1_hit["stop"] - round(entry, 5)) < 1e-9
+          and be_done["status"] == "CLOSED" and be_done["exit_kind"] == "BE"
+          and abs(be_done["r_gross"] - 0.75) < 1e-9
+          and abs(be_done["r_result"] - want_be_net) < 1e-9
+          and be_same["exit_kind"] == "BE" and be_same["half_done"]
+          and abs(be_same["r_gross"] - 0.75) < 1e-9
+          and time_done["exit_kind"] == "TIME" and abs(time_done["exit_price"] - tp_bar.c) < 1e-9
+          and abs(time_done["r_gross"] - want_time_gross) < 1e-4      # r_gross: 4 decimals
+          and time_plain["exit_kind"] == "TIME" and not time_plain["half_done"]
+          and time_plain["r_result"] < 0.1
+          and abs(time_plain["r_gross"] - want_plain_runner) < 1e-3
+          and len(n1) == 2 and not n2 and len(n3) == 2 and not n4
+          and any("TP1" in x for x in n1) and any("закрито (BE)" in x for x in n3)
+          and len(sent) == 2
+          and sent[0][1] == "harmonic_update" and sent[1][1] == "harmonic_update"
+          and sent[0][0] == f"harmonic-update:{tr['id']}:TP1"
+          and sent[1][0] == f"harmonic-update:{tr['id']}:CLOSED"
+          and saved_tp1["status"] == "TP1_HIT"
+          and all(x in tp_txt for x in ("TP1", "+1.5R", "половину", "беззбиток"))
+          and all(x in cl_txt for x in ("Беззбиток", "Результат", f"{want_be_net:+.2f}R"))
+          and final["status"] == "CLOSED" and final["exit_kind"] == "BE"
+          and sm["closed"] == 1 and sm["wins"] == 1 and sm["total_r"] == want_be_net)
+    return ok, (f"SL={sl['r_result']}, TP1={tp1_hit['status']}, BE={be_done['r_result']}, "
+                f"TIME={time_done['r_result']}, повідомлень={len(sent)}, "
+                f"key={sent[0][0] if sent else ''}")
+
+
+def test_harmonic_no_trade_inside_trade() -> tuple[bool, str]:
+    """While a harmonic trade is open on the pair, a new confirmed pattern is skipped
+    and logged, not announced; once that trade is closed, the next card is sent and
+    tracked. The skipped card is never claimed, so nothing is lost if the pattern is
+    still fresh when the pair becomes free. Also checks the separate book and stats.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()[:81]              # Bull Bat confirmed on bar 79
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    plan = H.trade_plan(ev, 1.10200)
+    now = datetime.now(timezone.utc)
+    seeded = H.new_trade("EURUSD=X", ev, plan, now, spread_pips=1.2, entry=1.10200)
+    seeded["id"] = "H-EURUSD=X:99:1"          # an earlier trade of this pair
+    seeded["name"] = "Bear Crab"
+    seeded["side"] = "SELL"
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    store.save_harmonic_trade(seeded)
+    sent: list[tuple[str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, text))
+        return "sent", None
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = type("Q", (), {"mid": 1.10200})()
+        return s
+
+    saved_min = H.MIN_BARS
+    H.MIN_BARS = 60
+    try:
+        bull = _trend_frames("bull", "bull")
+        open1 = H.open_trade_for(store, "EURUSD=X")
+        n1 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles), now, ENV.risk,
+                                send=True, sender=sender, frames=bull, open_trade=open1)
+        blocked_sent = len(sent)
+        # Close the seeded trade, as advance_trade would: the pair is free again.
+        closed = dict(seeded, status="CLOSED", half_done=False, exit_kind="SL",
+                      exit_price=seeded["stop"], closed_at=now.isoformat(),
+                      r_gross=-1.0, r_result=-1.0, updated_at=now.isoformat())
+        store.save_harmonic_trade(closed)
+        open2 = H.open_trade_for(store, "EURUSD=X")
+        n2 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles), now, ENV.risk,
+                                send=True, sender=sender, frames=bull, open_trade=open2)
+        open3 = H.open_trade_for(store, "EURUSD=X")
+        trades = store.list_harmonic_trades(limit=10)
+        sm = H.summary(trades)
+        txt = H.format_summary(sm, [open3] if open3 else [])
+    finally:
+        H.MIN_BARS = saved_min
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    ok = (open1 is not None and open1["id"] == "H-EURUSD=X:99:1"
+          and len(n1) == 1 and "вже є відкрита угода" in n1[0] and blocked_sent == 0
+          and open2 is None and len(n2) == 1 and len(sent) == 1
+          and sent[0][0].startswith("harmonic:EURUSD=X:11:")
+          and open3 is not None and open3["id"] == f"H-EURUSD=X:{ev.pid}:{ev.d_time}"
+          and open3["status"] == "ACTIVE" and len(trades) == 2
+          and sm["open"] == 1 and sm["closed"] == 1 and sm["losses"] == 1
+          and sm["total_r"] == -1.0
+          and "Гармоніка" in txt and "окремо від ALSR" in txt
+          and "Bull Bat" in txt)
+    return ok, (f"відкрита={open1['id'] if open1 else None}, пропущено={len(n1)}, "
+                f"надіслано при відкритій={blocked_sent}, після закриття={len(n2)}, "
+                f"нова={open3['id'] if open3 else None}, угод={len(trades)}, "
+                f"гармоніка closed={sm['closed']} total_r={sm['total_r']}")
+
+
+def test_harmonic_pause_after_stops() -> tuple[bool, str]:
+    """2.8.29 circuit breaker: after PAUSE_AFTER_STOPS full stops in a row, the
+    harmonic book sends no new cards for PAUSE_HOURS after the last one. The streak
+    is counted from real closes (advance_open), a break-even does not reset it, a
+    win does, the skip is logged once, and once the pause is over cards resume.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    plan = H.trade_plan(ev, 1.10200)
+    opened = datetime.fromtimestamp(ev.at + H.BAR_SEC, tz=timezone.utc)
+    t0 = opened + timedelta(minutes=5)
+    entry, stop = plan["entry"], plan["stop"]
+
+    def mk(tid):
+        t = H.new_trade("EURUSD=X", ev, plan, opened, spread_pips=1.2, entry=entry)
+        t["id"] = tid
+        return t
+
+    def stop_bar(t):
+        return _c(t["bar_after"], entry, entry + 0.0001, stop - 0.0003, stop - 0.0001)
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = type("Q", (), {"mid": entry})()
+        return s
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    sent: list[tuple[str, str]] = []
+    saved_min = H.MIN_BARS
+    try:
+        # first full stop: streak 1, no pause yet
+        t1 = mk("H-PAUSE-1")
+        store.save_harmonic_trade(t1)
+        n1 = H.advance_open(store, "EURUSD=X", snap_with([stop_bar(t1)]),
+                            t0 + timedelta(minutes=10), send=False)
+        s_after1 = H.stop_streak(store)
+        p_after1 = H.pause_until(store)
+        # break-even (positive) resets the streak
+        store.set_setting("harmonic_stop_streak", "1")
+        H.note_closed(store, {"status": "CLOSED", "exit_kind": "BE", "r_result": 0.55}, t0)
+        streak_after_be = H.stop_streak(store)
+        # small negative time exit neither adds nor resets
+        store.set_setting("harmonic_stop_streak", "1")
+        H.note_closed(store, {"status": "CLOSED", "exit_kind": "TIME", "r_result": -0.2}, t0)
+        streak_after_time = H.stop_streak(store)
+        # second full stop in a row -> pause
+        t2 = mk("H-PAUSE-2")
+        store.save_harmonic_trade(t2)
+        n2 = H.advance_open(store, "EURUSD=X", snap_with([stop_bar(t2)]),
+                            t0 + timedelta(minutes=20), send=False)
+        until = H.pause_until(store)
+        closed2 = store.get_harmonic_trade("H-PAUSE-2")
+        want_until = H._parse_dt(closed2["closed_at"]) + timedelta(hours=H.PAUSE_HOURS)
+        streak_after_pause = H.stop_streak(store)
+
+        H.MIN_BARS = 60
+        frames = _trend_frames("bull", "bull")
+
+        def sender(key, kind, text):
+            if not store.claim_message(key, kind, None):
+                return "skipped", None
+            sent.append((key, text))
+            return "sent", None
+
+        now_paused = want_until - timedelta(hours=1)
+        # during the pause: no card, note says pause, logged once
+        p1 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles[:81]), now_paused,
+                                ENV.risk, send=True, sender=sender, frames=frames)
+        p2 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles[:81]),
+                                now_paused + timedelta(minutes=2), ENV.risk,
+                                send=True, sender=sender, frames=frames)
+        logged_pause = store.get_setting("harmonic_pause_last", "")
+        sent_paused = len(sent)
+        # after the pause: the card goes out again (no stale skip)
+        p3 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles[:81]),
+                                want_until + timedelta(minutes=1), ENV.risk,
+                                send=True, sender=sender, frames=frames)
+        sent_after = len(sent)
+    finally:
+        H.MIN_BARS = saved_min
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    ok = (s_after1 == 1 and p_after1 is None
+          and streak_after_be == 0 and streak_after_time == 1
+          and until is not None and abs((until - want_until).total_seconds()) < 1
+          and streak_after_pause == 0
+          and any("2 стопи підряд" in x for x in n2)
+          and any("пауза" in x for x in n2)
+          and sent_paused == 0
+          and p1 and p2 and "пауза" in p1[0] and "пауза" in p2[0]
+          and logged_pause == until.isoformat()
+          and sent_after == 1 and p3 and "Bull Bat" in p3[0])
+    return ok, (f"після 1 стопа streak={s_after1} pause={p_after1}, після BE={streak_after_be}, "
+                f"після TIME={streak_after_time}, пауза до {until}, "
+                f"надіслано під час паузи={sent_paused}, після паузи={sent_after}")
+
+
+def test_harmonic_reliable_patterns() -> tuple[bool, str]:
+    """2.8.30: only allowed pattern families may become cards.
+
+    'Shark', 'Bat', '5-0' allow Bear/Bull Shark, Bat, ALT Bat and 5-0 and block
+    everything else (AB=CD, Three Drives, chart patterns). No list or 'all' means
+    every pattern, as before. A blocked pattern is not sent, does not open a tracked
+    trade, and is reported in the notes.
+    """
+    import harmonic as H
+    import store as _store
+
+    fams = ("Shark", "Bat", "5-0")
+    allowed = ["Bear Shark", "Bull Shark", "Bear Bat", "Bull Bat", "Bull ALT Bat",
+               "Bear 5-0", "Bull 5-0"]
+    blocked = ["Bear AB=CD", "Bull Gartley", "Bear Three Drives", "Double Top", "Bear Flag"]
+    rules_ok = (all(H.pattern_allowed(n, fams) for n in allowed)
+                and not any(H.pattern_allowed(n, fams) for n in blocked)
+                and H.pattern_allowed("Bear AB=CD", None)
+                and H.pattern_allowed("Double Top", ())
+                and H.pattern_allowed("Bear AB=CD", ("all",))
+                and H.pattern_allowed("Bear AB=CD", ("*",))
+                and H.pattern_allowed("Bear AB=CD", ("ab=",)))
+
+    # The test candles confirm Bull Bat on bar 79; Bull Bat belongs to "Bat".
+    candles = _zz_candles()[:81]
+    if not any(e.name == "Bull Bat" for e in H.scan_confirmed(candles)):
+        return False, "тестові свічки не дають Bull Bat"
+
+    def run(patterns):
+        db = tempfile.mktemp(suffix=".db")
+        st = _store.Store(sqlite_path=db)
+        out: list = []
+
+        def sender(key, kind, text):
+            if not st.claim_message(key, kind, None):
+                return "skipped", None
+            out.append((key, text))
+            return "sent", None
+
+        def snap_with(m5):
+            s = type("Snap", (), {})()
+            s.candles = {"M5": m5}
+            s.quote = type("Q", (), {"mid": 1.10200})()
+            return s
+
+        try:
+            notes = H.notify_confirmed(st, "EURUSD=X", snap_with(candles),
+                                       datetime.now(timezone.utc), ENV.risk, send=True,
+                                       sender=sender, frames=_trend_frames("bull", "bull"),
+                                       patterns=patterns)
+            return notes, out, len(st.list_harmonic_trades(limit=10))
+        finally:
             try:
-                os.remove(path)
+                os.remove(db)
             except OSError:
                 pass
 
-    ok = (not n_early and len(n_dip) == 1 and not n_live and not n_closed and len(sent) == 1
-          and sent[0][0].startswith("harmonic:EURUSD=X:11:") and "Bull Bat" in sent[0][1]
-          and not n_bear_above and len(n_bear) == 1 and len(sent_bear) == 1
-          and "Bear Bat" in sent_bear[0][1])
-    return ok, (f"до підтвердження={len(n_early)}, жива BUY={len(n_dip)}, "
-                f"повтор={len(n_live)}, після закриття={len(n_closed)}, "
-                f"надіслано BUY={len(sent)}, SELL вище D={len(n_bear_above)}, "
-                f"SELL жива={len(n_bear)}")
+    saved_min = H.MIN_BARS
+    H.MIN_BARS = 60
+    try:
+        n_ok, s_ok, tr_ok = run(fams)
+        n_bad, s_bad, tr_bad = run(("Shark",))
+        n_all, s_all, tr_all = run(None)
+    finally:
+        H.MIN_BARS = saved_min
+
+    ok = (rules_ok
+          and len(s_ok) == 1 and tr_ok == 1 and any("Bull Bat" in x for x in n_ok)
+          and not s_bad and tr_bad == 0 and len(n_bad) == 1
+          and "не зі списку надійних" in n_bad[0] and "Shark" in n_bad[0]
+          and len(s_all) == 1 and tr_all == 1)
+    return ok, (f"правила={rules_ok}, Bat дозволено: надіслано={len(s_ok)} угод={tr_ok}; "
+                f"Shark-only: надіслано={len(s_bad)} угод={tr_bad} нотатка={n_bad[:1]}; "
+                f"без фільтра: надіслано={len(s_all)}")
+
+
+def test_harmonic_trend_filter() -> tuple[bool, str]:
+    """Only patterns that trade WITH the higher-timeframe trend are sent: BUY needs a
+    bullish trend, SELL a bearish one. The trend is the ALSR structure on H4; when H4
+    is flat H1 decides; both flat = no trend = nothing is sent. HARMONIC_TREND=false
+    (require_trend=False) turns the filter off. A blocked pattern is reported in the
+    dry-run notes and logged once instead of being sent.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()
+    bull_c = candles[:81]                       # Bull Bat confirmed on bar 79
+    bear_c = _mirror(candles)[:81]              # Bear Bat confirmed on bar 79
+    if not (H.scan_confirmed(bull_c) and H.scan_confirmed(bear_c)):
+        return False, "тестові свічки не дають обох фігур"
+
+    sides = (H.trend_side(_trend_frames("bull", "bear")),
+             H.trend_side(_trend_frames("range", "bear")),
+             H.trend_side(_trend_frames("range", "range")),
+             H.trend_side({}),
+             H.trend_side(_trend_frames("bull", "range"), ("H4",)),
+             H.trend_side(_trend_frames("range", "bull"), ("H4",)))
+    if sides != ("bull", "bear", "range", "range", "bull", "range"):
+        return False, f"trend_side: {sides}"
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = type("Q", (), {"mid": 1.10030})()
+        return s
+
+    def run(m5, frames, require=True):
+        db = tempfile.mktemp(suffix=".db")
+        st = _store.Store(sqlite_path=db)
+        out: list = []
+
+        def sender(key, kind, text):
+            if not st.claim_message(key, kind, None):
+                return "skipped", None
+            out.append((key, text))
+            return "sent", None
+
+        try:
+            notes = H.notify_confirmed(st, "EURUSD=X", snap_with(m5),
+                                       datetime.now(timezone.utc), ENV.risk, send=True,
+                                       sender=sender, frames=frames, require_trend=require)
+            return notes, out
+        finally:
+            try:
+                os.remove(db)
+            except OSError:
+                pass
+
+    saved_min = H.MIN_BARS
+    H.MIN_BARS = 60
+    try:
+        n_bull, s_bull = run(bull_c, _trend_frames("bull", "range"))
+        n_against, s_against = run(bull_c, _trend_frames("bear", "bear"))
+        n_flat, s_flat = run(bull_c, _trend_frames("range", "range"))
+        n_h1, s_h1 = run(bull_c, _trend_frames("range", "bull"))
+        n_bear, s_bear = run(bear_c, _trend_frames("bear", "bull"))
+        n_bear_against, s_bear_against = run(bear_c, _trend_frames("range", "bull"))
+        n_off, s_off = run(bull_c, _trend_frames("bear", "bear"), require=False)
+    finally:
+        H.MIN_BARS = saved_min
+
+    ok = (len(s_bull) == 1 and not s_against and not s_flat and len(s_h1) == 1
+          and len(s_bear) == 1 and not s_bear_against and len(s_off) == 1
+          and any("проти тренду" in x for x in n_against)
+          and any("проти тренду" in x for x in n_flat))
+    return ok, (f"BUY у висхідному={len(s_bull)}, BUY проти={len(s_against)}, "
+                f"без тренду={len(s_flat)}, BUY при H4 range/H1 bull={len(s_h1)}, "
+                f"SELL у низхідному={len(s_bear)}, SELL при H1 bull={len(s_bear_against)}, "
+                f"фільтр вимкнено={len(s_off)}")
 
 
 TESTS = [
@@ -4003,8 +4501,14 @@ TESTS = [
     ("Reference rate follows the pair", test_reference_rate_follows_the_pair),
     ("Scan checks each pair separately", test_scan_checks_each_pair_separately),
     ("Harmonic Bat rules and trade plan", test_harmonic_bat_rules_and_plan),
+    ("Harmonic card plan: market entry, 6-pip stop floor, 1.5R TP1", test_harmonic_trade_plan),
     ("Harmonic alert card is sent once", test_harmonic_alert_card_and_once),
-    ("Harmonic alert fires on the live candle", test_harmonic_alert_fires_on_live_candle),
+    ("Harmonic alert waits for the closed bar", test_harmonic_alert_waits_for_closed_bar),
+    ("Harmonic trade lifecycle: TP1, BE, SL, 48h, messages once", test_harmonic_trade_lifecycle),
+    ("Harmonic: no new trade while one is open", test_harmonic_no_trade_inside_trade),
+    ("Harmonic: pause after 2 full stops in a row", test_harmonic_pause_after_stops),
+    ("Harmonic: only reliable pattern families become cards", test_harmonic_reliable_patterns),
+    ("Harmonic alerts follow the higher-timeframe trend", test_harmonic_trend_filter),
     ("Lifecycle: SL", test_lifecycle_sl),
     ("Lifecycle: TP1", test_lifecycle_tp1),
     ("Lifecycle: ambiguous candle → SL", test_lifecycle_ambiguous_candle),

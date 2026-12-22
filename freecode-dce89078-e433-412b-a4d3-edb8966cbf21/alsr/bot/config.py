@@ -181,6 +181,19 @@ class Env:
     # spend a daily signal slot. Works only if the ticker is one of the scanned pairs.
     enable_harmonic: bool = os.environ.get("ENABLE_HARMONIC", "true").lower() == "true"
     harmonic_symbol: str = os.environ.get("HARMONIC_SYMBOL", "EURUSD=X").strip().upper()
+    # Only cards that trade WITH the higher-timeframe trend (the ALSR structure on
+    # H4, falling back to H1 when H4 has no direction). Counter-trend patterns and a
+    # market with no trend at all are skipped. false = send every confirmed pattern.
+    harmonic_trend: bool = os.environ.get("HARMONIC_TREND", "true").lower() == "true"
+    harmonic_trend_tfs: str = os.environ.get("HARMONIC_TREND_TF", "H4,H1")
+    # 2.8.30: only these pattern families may become cards (substring match on the
+    # pattern name: "Shark", "Bat", "5-0" = Bear/Bull Shark, Bat, 5-0 and ALT Bat).
+    # On the 60-day EUR/USD sample these three families were the only ones with
+    # drawdown of 1-2.5R each and a positive expectancy (+33.5R over 30 SELL trades
+    # vs +27.4R over 128 trades for the whole book) - but the sample is small
+    # (8-14 trades per family), so this is a filter to validate forward, not a
+    # guarantee. "all" or an empty string sends every pattern again.
+    harmonic_patterns: str = os.environ.get("HARMONIC_PATTERNS", "Shark,Bat,5-0")
     risk: Risk = field(default_factory=Risk)
     data: DataCfg = field(default_factory=DataCfg)
 

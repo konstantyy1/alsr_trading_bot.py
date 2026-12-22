@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS outbox (
   last_error TEXT,
   last_try_at TIMESTAMPTZ
 );
+
+-- Harmonic indicator trades. Separate from `signals` on purpose: an indicator card
+-- is tracked like an ALSR trade (TP1 half, break-even, 48h limit, result in R) but
+-- it is NOT an ALSR setup - it spends no daily slot, blocks no ALSR entry and is
+-- counted only in its own block of /stats and the dashboard.
+CREATE TABLE IF NOT EXISTS harmonic_trades (
+  id TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL,
+  payload JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harmonic_status ON harmonic_trades (status);
+CREATE INDEX IF NOT EXISTS idx_harmonic_updated ON harmonic_trades (updated_at DESC);
 """
 
 SCHEMA_SQLITE = """
@@ -103,6 +117,8 @@ CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, sent_at TEXT, kind TE
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, kind TEXT, signal_id TEXT, text TEXT,
   created_at TEXT, attempts INTEGER DEFAULT 0, last_error TEXT, last_try_at TEXT);
+CREATE TABLE IF NOT EXISTS harmonic_trades (id TEXT PRIMARY KEY, symbol TEXT, status TEXT, updated_at TEXT, payload TEXT);
+CREATE INDEX IF NOT EXISTS idx_harmonic_updated ON harmonic_trades (updated_at DESC);
 """
 
 _LOOP = threading.Lock()
@@ -256,6 +272,49 @@ class Store:
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute("SELECT payload FROM signals WHERE id = %s" if self.backend == "postgres" else "SELECT payload FROM signals WHERE id = ?", (signal_id,))
+            row = cur.fetchone()
+        if not row:
+            return None
+        return row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"])
+
+    # ---------- harmonic trades ----------
+    def save_harmonic_trade(self, trade: dict) -> None:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            payload = json.dumps(trade, ensure_ascii=False)
+            if self.backend == "postgres":
+                cur.execute(
+                    """INSERT INTO harmonic_trades (id,symbol,status,updated_at,payload)
+                       VALUES (%s,%s,%s,%s,%s)
+                       ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, updated_at=EXCLUDED.updated_at, payload=EXCLUDED.payload""",
+                    (trade["id"], trade["symbol"], trade["status"], trade["updated_at"], payload),
+                )
+            else:
+                cur.execute(
+                    """INSERT INTO harmonic_trades (id,symbol,status,updated_at,payload)
+                       VALUES (?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, payload=excluded.payload""",
+                    (trade["id"], trade["symbol"], trade["status"], trade["updated_at"], payload),
+                )
+
+    def list_harmonic_trades(self, statuses: list[str] | None = None, limit: int = 50) -> list[dict]:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            if statuses:
+                marks = ",".join(["%s"] * len(statuses)) if self.backend == "postgres" else ",".join(["?"] * len(statuses))
+                cur.execute(f"SELECT payload FROM harmonic_trades WHERE status IN ({marks}) ORDER BY updated_at DESC LIMIT {int(limit)}", tuple(statuses))
+            else:
+                cur.execute(f"SELECT payload FROM harmonic_trades ORDER BY updated_at DESC LIMIT {int(limit)}")
+            rows = cur.fetchall()
+        return [r["payload"] if isinstance(r["payload"], dict) else json.loads(r["payload"]) for r in rows]
+
+    def get_harmonic_trade(self, trade_id: str) -> dict | None:
+        self.init()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT payload FROM harmonic_trades WHERE id = %s" if self.backend == "postgres" else "SELECT payload FROM harmonic_trades WHERE id = ?", (trade_id,))
             row = cur.fetchone()
         if not row:
             return None

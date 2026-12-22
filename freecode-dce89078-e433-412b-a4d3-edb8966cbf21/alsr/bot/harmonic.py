@@ -1,11 +1,13 @@
 """Harmonic & Chart Patterns (ZigZag) on M5 - port of the TradingView indicator.
 
 Source: "Harmonic & Chart Patterns [AI-AlgoCode]" (© EA Quantum Lab, Pine v6).
-The ZigZag (Depth 5, no minimum swing), the 38 pattern rules with their Fibonacci
-ratio windows and the trade plan are copied 1:1 from that script, so a pattern the
-indicator marks as confirmed is confirmed here on the same bar. The only difference
-is the candle feed: the bot uses the Yahoo M5 candles it already loads, not
-TradingView's.
+The ZigZag (Depth 5, no minimum swing) and the 38 pattern rules with their Fibonacci
+ratio windows are copied 1:1 from that script, so a pattern the indicator marks as
+confirmed is confirmed here on the same bar. The only difference in detection is the
+candle feed: the bot uses the Yahoo M5 candles it already loads, not TradingView's.
+The Telegram card does NOT show the indicator's own trade plan (limit at D, 0.13*AD
+stop) - it shows the bot's plan from trade_plan() below, which backtests positive
+after spread where the indicator plan lost (see MIN_STOP_PIPS / TP1_R).
 
 Confirmed patterns only. The indicator also draws a dashed "forming" pattern that is
 recalculated on the last bar and can change or disappear - it repaints, so it is never
@@ -13,17 +15,22 @@ sent here.
 
 When a pattern is "confirmed": on the bar where the NEXT ZigZag swing appears. From
 that moment point D is fixed and never moves. Every scan replays the ZigZag over the
-closed M5 candles and looks at confirmation events of the last few bars only, so a
-stale pattern is never sent late. Each alert is claimed in the `messages` table by
+CLOSED M5 candles only and looks at confirmation events of the last few bars, so a
+stale pattern is never sent late and a forming candle can never produce a card that
+later disappears. Each alert is claimed in the `messages` table by
 (pattern, D bar time): a restart or a re-scan cannot send it twice.
 
-These alerts are NOT ALSR setups: they do not open a journal trade, do not spend a
-daily signal slot and do not change /stats.
+Since 2.8.28 the bot also TRACKS each confirmed pattern like an ALSR trade: the trade
+is stored in `harmonic_trades`, only one open trade per pair at a time (a new pattern
+is skipped while one is open), and the bot sends updates on TP1 (close half, stop to
+break-even) and on the close (stop / break-even / 48 hours). These trades are still
+NOT ALSR setups: they spend no daily signal slot, block no ALSR entry, and are counted
+only in their own block of /stats and the dashboard (see summary()).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import notify
 from markettime import warsaw_str
@@ -36,6 +43,39 @@ MAX_PIVOTS = 60
 # Trade plan inputs of the indicator.
 SL_K, TP1_K, TP2_K = 0.13, 0.382, 0.618        # harmonic: x AD from point D
 CSL_K, CTP1_K, CTP2_K = 0.5, 1.0, 1.618        # chart patterns: x height
+
+# Bot trade plan for a confirmed pattern (the indicator's own planLevels stays in
+# Event.entry/stop/tp1/tp2, the card shows THIS plan instead). Backtest on 60 days
+# of Yahoo M5 (EUR/USD + GBP/USD, H4/H1 trend filter, spread 1.2 pips per trade):
+# the indicator plan (limit at D, stop 0.13*AD = 1-3 pips, TP 0.382/0.618*AD) lost
+# after spread in every slice, because 1.2 pips cost 0.4-0.9R of a 1.4-pip stop.
+# This plan was positive in all four slices (avg +0.11..+0.23R per signal):
+#   * enter at market at the confirmation price (no limit order at D);
+#   * stop = max(indicator stop, MIN_STOP_PIPS) from the entry, so the spread is
+#     about 0.2R, not 0.9R;
+#   * TP1 = 1.5R: close half, move the stop to break-even;
+#   * the other half runs to the break-even stop or RUNNER_HOURS, then close.
+# Caveat from the same backtest: the 60-day window was a falling market (EUR/USD
+# -5.8%, GBP/USD -3.6%), so the edge came mostly from SELL signals and the long
+# runners; BUY signals lost in that sample. Trend-following, not a guarantee.
+MIN_STOP_PIPS = 6.0
+TP1_R = 1.5
+RUNNER_HOURS = 48
+
+# Trade tracking (2.8.28). One M5 bar is 300 s; the entry is the close of the
+# confirming bar, so only bars starting at or after bar_after can act on the trade.
+BAR_SEC = 300
+OPEN_STATES = ("ACTIVE", "TP1_HIT")
+# Circuit breaker (2.8.29): after this many consecutive FULL stops (-1.00R) the
+# harmonic book stops announcing new cards for PAUSE_HOURS hours. The trade that
+# made the streak is already closed, so its updates (BE/TP1) are not affected - only
+# NEW cards are paused. A winning trade resets the streak; a break-even/partial
+# close neither adds to it nor resets it. On the 60-day EUR/USD M5 book this cut the
+# worst stop streak from 9 to 6 and the drawdown from -12.6R to -7.5R while keeping
+# the total positive (+30.7R vs +27.4R). Set PAUSE_AFTER_STOPS=0 to switch it off.
+PAUSE_AFTER_STOPS = 2
+PAUSE_HOURS = 12
+_EPS = 1e-9
 
 # How many closed M5 bars back a confirmation event is still worth an alert.
 MAX_AGE_BARS = 3
@@ -333,34 +373,148 @@ def _utc(ts: int) -> datetime:
     return datetime.fromtimestamp(int(ts), tz=timezone.utc)
 
 
-def format_alert(ev: Event, symbol: str, risk, price_now: float | None = None) -> str:
+_TREND_UA = {"bull": "бичачий", "bear": "ведмежий", "range": "діапазон"}
+
+
+def trend_side(frames, tfs=("H4", "H1")) -> str:
+    """Higher-timeframe trend used to filter harmonic alerts: 'bull', 'bear' or 'range'.
+
+    Same structure the ALSR setups already read (analysis.analyse: swing structure
+    plus BOS). The first timeframe in `tfs` with a direction decides; if H4 has no
+    direction, H1 is consulted; if both are flat, there is no trend ('range').
+    """
+    for tf in tfs:
+        fr = (frames or {}).get(tf)
+        structure = getattr(fr, "structure", "range") if fr is not None else "range"
+        if structure in ("bull", "bear"):
+            return structure
+    return "range"
+
+
+def _trend_label(frames, tfs) -> str:
+    parts = []
+    for tf in tfs:
+        fr = (frames or {}).get(tf)
+        structure = getattr(fr, "structure", "range") if fr is not None else "range"
+        parts.append(f"{tf} {_TREND_UA.get(structure, 'діапазон')}")
+    return ", ".join(parts)
+
+
+def trade_plan(ev: Event, entry_price: float | None = None) -> dict:
+    """The bot's plan for a confirmed pattern (see MIN_STOP_PIPS / TP1_R above).
+
+    Entry is the market price at confirmation (entry_price, default: close of the
+    confirming bar). The stop is the indicator's stop distance (0.13*AD for harmonic,
+    0.5*height for chart patterns) but never tighter than MIN_STOP_PIPS. TP1 sits at
+    TP1_R times that stop; half is closed there and the stop moves to break-even.
+    """
+    d = 1 if ev.side == "BUY" else -1
+    entry = float(entry_price if entry_price is not None else ev.price)
+    risk_pips = max(abs(ev.entry - ev.stop) / PIP, MIN_STOP_PIPS)
+    s = risk_pips * PIP
+    return {"entry": entry, "stop": entry - d * s, "tp1": entry + d * TP1_R * s,
+            "risk_pips": risk_pips, "r1": TP1_R, "runner_hours": RUNNER_HOURS}
+
+
+def format_alert(ev: Event, symbol: str, risk, price_now: float | None = None,
+                 trend_note: str | None = None) -> str:
     """The Telegram card for one confirmed pattern (HTML, like the ALSR cards)."""
     pair = notify._pair(symbol)
     side = "🟢 BUY" if ev.side == "BUY" else "🔴 SELL"
     kind = "гармоніка" if ev.kind == "harmonic" else "графічна фігура"
-    risk_pips = abs(ev.entry - ev.stop) / PIP
-    r1 = abs(ev.tp1 - ev.entry) / PIP / risk_pips if risk_pips > 0 else 0.0
-    r2 = abs(ev.tp2 - ev.entry) / PIP / risk_pips if risk_pips > 0 else 0.0
+    plan = trade_plan(ev, price_now)
+    risk_pips = plan["risk_pips"]
+    r1 = plan["r1"]
     amount = float(risk.account_equity) * float(risk.risk_percent) / 100.0
     lots = amount / (risk_pips * 10.0) if risk_pips > 0 else 0.0
     lines = [
         f"<b>{notify._esc(pair)} · M5 · індикатор Harmonic</b>",
         f"{side} — <b>{notify._esc(ev.name)}</b> ({kind}, підтверджена)",
+    ]
+    if trend_note:
+        lines.append(f"Тренд: {notify._esc(trend_note)}")
+    lines += [
         "",
-        f"<b>Вхід {notify._f5(ev.entry)}</b>" + (f" · ціна зараз {notify._f5(price_now)}"
-                                                 if price_now else ""),
-        f"Стоп <b>{notify._f5(ev.stop)}</b> (−{risk_pips:.1f} pips)",
-        f"TP1 {notify._f5(ev.tp1)} (+{r1:.1f}R) · TP2 {notify._f5(ev.tp2)} (+{r2:.1f}R)",
+        f"<b>Вхід по ринку ≈ {notify._f5(plan['entry'])}</b>",
+        f"Стоп <b>{notify._f5(plan['stop'])}</b> (−{risk_pips:.1f} pips) · "
+        f"TP1 <b>{notify._f5(plan['tp1'])}</b> (+{r1:.1f}R)",
+        f"План: на TP1 закрити половину, стоп у беззбиток; решту тримати до "
+        f"{plan['runner_hours']} год — вихід по беззбитку або по ринку",
         "",
         f"Ризик {float(risk.risk_percent):g}% = {amount:.2f} USD → ≈{lots:.2f} лота "
         f"(10 USD/pip за лот)",
         f"D {notify._f5(ev.d_price)} · {warsaw_str(_utc(ev.d_time))} за Варшавою · "
         f"підтверджено {warsaw_str(_utc(ev.at))}",
         "",
-        "<i>Це сигнал індикатора, а не сетап ALSR: у журнал, ліміти й статистику бота "
-        "не входить.</i>",
+        "<i>Бот веде цю угоду окремо від ALSR: напише на TP1, беззбитку й закритті. "
+        "У ліміти, журнал і статистику ALSR вона не входить.</i>",
     ]
     return "\n".join(lines)
+
+
+def stop_streak(store) -> int:
+    """Consecutive full stops of the harmonic book since the last win / pause."""
+    try:
+        return int(float(store.get_setting("harmonic_stop_streak", "0") or 0))
+    except Exception:  # noqa: BLE001 - a broken setting must not stop the book
+        return 0
+
+
+def pause_until(store) -> datetime | None:
+    """End of the current post-stop pause, or None when the book is active."""
+    try:
+        return _parse_dt(store.get_setting("harmonic_pause_until", "") or None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def is_full_stop(trade: dict) -> bool:
+    """A trade closed at the full stop (-1.00R), not a break-even or time exit."""
+    r = trade.get("r_result")
+    if r is None:
+        return False
+    return trade.get("exit_kind") == "SL" or float(r) <= -0.99
+
+
+def note_closed(store, trade: dict, now: datetime) -> str | None:
+    """Update the stop streak after a tracked trade closes (2.8.29).
+
+    Returns a log line when this close starts a pause, else None. Called from
+    advance_open() on the OPEN_STATES -> CLOSED transition, so it runs once per trade.
+    """
+    if PAUSE_AFTER_STOPS <= 0 or trade.get("status") != "CLOSED":
+        return None
+    r = trade.get("r_result")
+    if r is None:
+        return None
+    streak = stop_streak(store)
+    if is_full_stop(trade):
+        streak += 1
+        if streak >= PAUSE_AFTER_STOPS:
+            closed_at = _parse_dt(trade.get("closed_at")) or now
+            until = closed_at + timedelta(hours=PAUSE_HOURS)
+            store.set_setting("harmonic_pause_until", until.isoformat())
+            store.set_setting("harmonic_stop_streak", "0")
+            return (f"Гармоніка: {streak} стопи підряд — пауза нових карток "
+                    f"до {until:%d.%m %H:%M} UTC")
+        store.set_setting("harmonic_stop_streak", str(streak))
+    elif float(r) > 0 and streak:
+        store.set_setting("harmonic_stop_streak", "0")
+    return None
+
+
+def pattern_allowed(name: str, patterns) -> bool:
+    """2.8.30: is this pattern name in the allowed families?
+
+    Substring match, case-insensitive: "Bat" matches Bear Bat, Bull Bat and the
+    ALT Bat variants; "5-0" matches Bear/Bull 5-0. No list, "*" or "all" = every
+    pattern is allowed (the pre-2.8.30 behaviour).
+    """
+    pats = [str(p).strip().lower() for p in (patterns or ()) if str(p).strip()]
+    if not pats or "*" in pats or "all" in pats:
+        return True
+    low = str(name).lower()
+    return any(p in low for p in pats)
 
 
 def alert_key(symbol: str, ev: Event) -> str:
@@ -368,75 +522,597 @@ def alert_key(symbol: str, ev: Event) -> str:
     return f"harmonic:{str(symbol).upper()}:{ev.pid}:{ev.d_time}"
 
 
-def live_still_valid(ev: Event, live) -> bool:
-    """Is a pattern confirmed by the FORMING candle still valid right now?
-
-    The indicator confirms a pattern on the bar where the next ZigZag swing appears,
-    and that can happen inside an M5 candle - waiting for its close costs up to five
-    minutes. So the forming candle is evaluated too, under one rule per direction.
-
-    Bullish (BUY, point D is a low): the confirming bar adds a new 5-bar HIGH pivot.
-    The ZigZag checks the high before the low and refuses to take both from one bar,
-    a high only grows during the candle, and D is a closed bar's low - so nothing the
-    candle does afterwards can take this confirmation back. Always valid.
-
-    Bearish (SELL, point D is a high): the confirming bar adds a new 5-bar LOW pivot
-    while the previous swing was up to D. If the same candle then climbs back above
-    D, the close replay updates the high pivot to this bar instead, no low pivot is
-    added, and the confirmation disappears. So a bearish live confirmation is sent
-    only while the candle's high is still at or below D.
-    """
-    eps = 1e-6
-    if ev.side == "BUY":
-        return True
-    return float(live.h) <= ev.d_price + eps
-
-
 def notify_confirmed(store, symbol: str, snap, now, risk, *, send: bool = True,
-                     sender=None, depth: int = DEPTH) -> list[str]:
-    """Send a card for every pattern confirmed recently, including on the live candle.
+                     sender=None, depth: int = DEPTH, frames=None,
+                     trend_tfs=("H4", "H1"), require_trend: bool = True,
+                     open_trade: dict | None = None,
+                     spread_pips: float | None = None,
+                     patterns=None) -> list[str]:
+    """Send a card for every pattern confirmed on a CLOSED M5 candle recently.
 
-    Closed M5 candles come first; the still-forming candle is appended as a
-    provisional bar so a confirmation is reported on the next scan instead of after
-    the candle closes. Such a live confirmation is reported only while price has not
-    gone back past D (see live_still_valid). The alert key is (pattern, D bar time),
-    so the live alert and the later closed-candle replay of the same pattern is one
-    message, never two.
+    Closed candles only (2.8.28): the forming candle is not evaluated. Before, a
+    confirmation seen on the live candle was sent at once, and a bearish one could
+    vanish when that candle closed with a new high - the replay then produced a
+    second "confirmed" card on the next candle (the two AB=CD cards the owner saw
+    40 minutes apart). Now a pattern is reported only on the bar that closed with the
+    next ZigZag swing, so a card can never be taken back and the same ZigZag swing
+    cannot confirm two bars in a row for the same pattern (the alert key is still
+    (pattern, D bar time) in the `messages` table, so a restart or a re-scan cannot
+    send it twice).
+
+    Trend filter: with require_trend (the default) only patterns that trade WITH the
+    higher-timeframe trend are sent - BUY in a bullish trend, SELL in a bearish one,
+    the trend taken from `frames` by trend_side() (H4, falling back to H1). A pattern
+    against the trend - or a market with no direction at all - is dropped and logged
+    once per pattern; require_trend=False turns the filter off (HARMONIC_TREND=false).
+
+    One trade at a time per pair: when `open_trade` is given (the pair already has a
+    tracked harmonic trade in ACTIVE or TP1_HIT), new cards are skipped and the skip is
+    logged once - "trade inside a trade" is exactly the spam this prevents.
+
+    Post-stop pause (2.8.29): after PAUSE_AFTER_STOPS consecutive full stops the book
+    takes no new cards until PAUSE_HOURS after the last one (state in settings, set by
+    note_closed() from advance_open()); the skip is logged once per pause.
+
+    Reliable patterns only (2.8.30): when `patterns` is given, a confirmed pattern
+    whose name does not match any of the allowed families (substring, see
+    pattern_allowed) is dropped and logged once - the card is not sent and no trade
+    is tracked. None = all patterns (the old behaviour).
+
+    A card that is actually sent creates the tracked trade (new_trade) in the same
+    store; the bot then follows it in advance_open().
 
     `sender(key, kind, text)` is the bot's delivery guard (claim + send + outbox);
     without it (or with send=False) nothing is sent and the summaries are returned,
     which is what the tests and a dry run use.
     """
+    tfs = tuple(str(t).strip().upper() for t in (trend_tfs or ()) if str(t).strip())
     raw = list(snap.candles.get("M5") or [])
-    live = raw[-1] if raw and not getattr(raw[-1], "complete", True) else None
-    closed = [c for c in raw if getattr(c, "complete", True)]
-    if len(closed) < MIN_BARS:
+    bars = [c for c in raw if getattr(c, "complete", True)]
+    if len(bars) < MIN_BARS:
         return []
-    bars = closed + ([live] if live is not None else [])
     events = scan_confirmed(bars, depth=depth)
     last = len(bars) - 1
     fresh = [e for e in events if 0 <= last - e.bar <= MAX_AGE_BARS]
-    if live is not None:
-        fresh = [e for e in fresh if e.bar != last or live_still_valid(e, live)]
+    notes: list[str] = []
+    trend = trend_side(frames, tfs)
+    if require_trend:
+        want = {"BUY": "bull", "SELL": "bear"}
+        blocked = [e for e in fresh if trend != want.get(e.side)]
+        fresh = [e for e in fresh if trend == want.get(e.side)]
+        if blocked:
+            names = ", ".join(f"{e.name} ({e.side})" for e in blocked[:3])
+            note = f"Гармоніка: пропущено проти тренду ({trend}): {names}"
+            notes.append(note)
+            if send:
+                skip_key = f"{symbol}:{blocked[0].pid}:{blocked[0].d_time}"
+                try:
+                    if store.get_setting("harmonic_skip_last", "") != skip_key:
+                        store.set_setting("harmonic_skip_last", skip_key)
+                        store.log("info", "harmonic", note)
+                except Exception:  # noqa: BLE001 - logging must never stop the scan
+                    pass
+    if patterns:
+        allowed = [e for e in fresh if pattern_allowed(e.name, patterns)]
+        dropped = [e for e in fresh if not pattern_allowed(e.name, patterns)]
+        if dropped:
+            names = ", ".join(f"{e.name} ({e.side})" for e in dropped[:3])
+            listed = ", ".join(str(p).strip() for p in patterns if str(p).strip())
+            note = f"Гармоніка: пропущено — фігура не зі списку надійних ({listed}): {names}"
+            notes.append(note)
+            if send:
+                skip_key = f"{symbol}:{dropped[0].pid}:{dropped[0].d_time}"
+                try:
+                    if store.get_setting("harmonic_skip_pattern_last", "") != skip_key:
+                        store.set_setting("harmonic_skip_pattern_last", skip_key)
+                        store.log("info", "harmonic", note)
+                except Exception:  # noqa: BLE001 - logging must never stop the scan
+                    pass
+        fresh = allowed
     if not fresh:
-        return []
+        return notes
+    if PAUSE_AFTER_STOPS > 0:
+        now_dt = _parse_dt(now) or datetime.now(timezone.utc)
+        until = pause_until(store)
+        if until is not None and now_dt < until:
+            names = ", ".join(f"{e.name} ({e.side})" for e in fresh[:3])
+            note = (f"Гармоніка: пауза після {PAUSE_AFTER_STOPS} стопів підряд "
+                    f"до {until:%d.%m %H:%M} UTC — пропущено: {names}")
+            notes.append(note)
+            if send:
+                pause_key = until.isoformat()
+                try:
+                    if store.get_setting("harmonic_pause_last", "") != pause_key:
+                        store.set_setting("harmonic_pause_last", pause_key)
+                        store.log("info", "harmonic", note)
+                except Exception:  # noqa: BLE001 - logging must never stop the scan
+                    pass
+            return notes
+    if open_trade is not None:
+        # Trade inside a trade: the pair already has a harmonic trade being tracked.
+        # A second pattern on the same move is the same bet, so it is not announced.
+        names = ", ".join(f"{e.name} ({e.side})" for e in fresh[:3])
+        note = (f"Гармоніка: пропущено — вже є відкрита угода "
+                f"{open_trade.get('name')} ({open_trade.get('side')}) "
+                f"{open_trade.get('id')}: {names}")
+        notes.append(note)
+        if send:
+            skip_key = f"open:{open_trade.get('id')}:{fresh[0].pid}:{fresh[0].d_time}"
+            try:
+                if store.get_setting("harmonic_skip_open_last", "") != skip_key:
+                    store.set_setting("harmonic_skip_open_last", skip_key)
+                    store.log("info", "harmonic", note)
+            except Exception:  # noqa: BLE001
+                pass
+        return notes
     quote = getattr(snap, "quote", None)
     price_now = float(quote.mid) if quote is not None else float(bars[-1].c)
-    notes: list[str] = []
+    trend_note = _trend_label(frames, tfs) if require_trend else None
+    if spread_pips is None:
+        try:
+            from config import ENV
+            spread_pips = float(ENV.data.assumed_spread_pips)
+        except Exception:  # noqa: BLE001
+            spread_pips = 0.0
     for ev in fresh:
-        summary = (f"Гармоніка: {ev.name} ({ev.side}), вхід {ev.entry:.5f}, "
-                   f"стоп {ev.stop:.5f}, D {ev.d_price:.5f}")
+        plan = trade_plan(ev, price_now)
+        summary = (f"Гармоніка: {ev.name} ({ev.side}), вхід {plan['entry']:.5f}, "
+                   f"стоп {plan['stop']:.5f}, TP1 {plan['tp1']:.5f}, D {ev.d_price:.5f}")
         if not send or sender is None:
             notes.append(summary)
             continue
-        text = format_alert(ev, symbol, risk, price_now)
+        text = format_alert(ev, symbol, risk, price_now, trend_note=trend_note)
         try:
             outcome, err = sender(alert_key(symbol, ev), "harmonic", text)
         except Exception as exc:  # noqa: BLE001 - one alert must not break the scan
             outcome, err = "error", str(exc)
         if outcome == "sent":
+            trade = new_trade(symbol, ev, plan, now, spread_pips=spread_pips,
+                              trend_note=trend_note, entry=price_now)
+            try:
+                if store.get_harmonic_trade(trade["id"]) is None:
+                    store.save_harmonic_trade(trade)
+            except Exception as exc:  # noqa: BLE001 - a card went out; log the rest
+                store.log("warn", "harmonic", f"угоду {trade['id']} не збережено: {exc}")
             store.log("info", "harmonic", summary)
             notes.append(summary)
         elif outcome == "error":
             store.log("error", "harmonic", f"{summary}: {err}")
     return notes
+
+
+# ------------------------------------------------------------ trade tracking (2.8.28)
+def _parse_dt(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _iso_ts(ts: int) -> str:
+    return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+
+
+def _duration(opened_at, closed_at) -> str:
+    a, b = _parse_dt(opened_at), _parse_dt(closed_at)
+    if a is None or b is None:
+        return ""
+    mins = max(0, int((b - a).total_seconds() // 60))
+    h, m = divmod(mins, 60)
+    if h >= 24:
+        d, h = divmod(h, 24)
+        return f"{d} д {h} год"
+    return f"{h} год {m:02d} хв" if h else f"{m} хв"
+
+
+def trade_id(symbol: str, ev: Event) -> str:
+    return f"H-{str(symbol).upper()}:{ev.pid}:{ev.d_time}"
+
+
+def new_trade(symbol: str, ev: Event, plan: dict, now: datetime,
+              spread_pips: float = 0.0, trend_note: str | None = None,
+              entry: float | None = None) -> dict:
+    """The tracked trade created when a confirmed card is actually sent.
+
+    Entry is the price the card was built with (quote mid at confirmation, or the
+    confirming close); stop/tp1 come from the same plan. Only bars after the
+    confirming bar act on the trade (bar_after), because the entry is its close.
+    """
+    r5 = lambda v: round(float(v), 5)  # noqa: E731
+    now_dt = _parse_dt(now) or datetime.now(timezone.utc)
+    entry_px = float(entry if entry is not None else plan["entry"])
+    stop_px = float(plan["stop"])
+    risk_pips = float(plan["risk_pips"])
+    return {
+        "id": trade_id(symbol, ev),
+        "symbol": str(symbol).upper(),
+        "side": ev.side,
+        "name": ev.name,
+        "pid": int(ev.pid),
+        "kind": ev.kind,
+        "status": "ACTIVE",
+        "opened_at": now_dt.isoformat(),
+        "confirm_bar": int(ev.at),
+        "bar_after": int(ev.at) + BAR_SEC,
+        "entry": r5(entry_px),
+        "stop": r5(stop_px),
+        "tp1": r5(plan["tp1"]),
+        "risk_pips": round(risk_pips, 2),
+        "r1": float(plan.get("r1", TP1_R)),
+        "runner_hours": int(plan.get("runner_hours", RUNNER_HOURS)),
+        "spread_pips": round(float(spread_pips or 0.0), 2),
+        "d_price": r5(ev.d_price),
+        "trend_note": trend_note or "",
+        "half_done": False,
+        "best_r": 0.0,
+        "tp1_hit_at": None,
+        "exit_price": None,
+        "exit_kind": None,
+        "closed_at": None,
+        "r_gross": None,
+        "r_result": None,
+        "updated_at": now_dt.isoformat(),
+    }
+
+
+def net_result(gross: float, spread_pips: float, risk_pips: float) -> float:
+    """Net R booked like ALSR (lifecycle.net_r): losses exact, wins pay the spread."""
+    gross = round(float(gross), 4)
+    if gross <= 0:
+        return round(gross, 2)
+    if risk_pips <= 0 or spread_pips <= 0:
+        return round(gross, 2)
+    return round(gross - float(spread_pips) / float(risk_pips), 2)
+
+
+def _finish(t: dict, exit_price: float, exit_kind: str, gross: float, close_ts: int,
+            half: bool, best_r: float, now: datetime) -> dict:
+    t["status"] = "CLOSED"
+    t["half_done"] = bool(half)
+    t["exit_price"] = round(float(exit_price), 5)
+    t["exit_kind"] = exit_kind
+    t["closed_at"] = _iso_ts(close_ts)
+    t["r_gross"] = round(float(gross), 4)
+    t["r_result"] = net_result(gross, float(t.get("spread_pips") or 0.0),
+                               float(t.get("risk_pips") or 0.0))
+    t["best_r"] = round(float(best_r), 2)
+    t["updated_at"] = now.isoformat()
+    return t
+
+
+def advance_trade(trade: dict, m5, now: datetime) -> dict:
+    """Advance one harmonic trade with closed M5 candles. Pure: returns a copy.
+
+    Same rules as the card plan and the backtest:
+      * only complete bars starting at or after bar_after (the confirming bar's
+        close is the entry) act on the trade, and only before the time limit;
+      * before TP1 the stop is checked first: stop -> closed at -1.00R (SL);
+      * TP1 hit -> half closed at +r1 R, stop moves to entry (status TP1_HIT, stop
+        saved as the entry); if the same bar also trades back to the entry, the
+        rest closes at break-even right away;
+      * after TP1 the rest closes when price returns to the entry (BE, gross
+        0.5*r1) or at the first scan after runner_hours, at the close of the last
+        bar before the limit (TIME, gross 0.5*r1 + 0.5*runner or just the runner);
+      * spread is charged on a winning trade only (net_result), like ALSR.
+    """
+    t = dict(trade)
+    if t.get("status") not in OPEN_STATES:
+        return t
+    now = _parse_dt(now) or datetime.now(timezone.utc)
+    is_buy = t.get("side") == "BUY"
+    entry = float(t["entry"])
+    stop = float(t["stop"])
+    tp1 = float(t["tp1"])
+    # 1R is the ORIGINAL risk. The saved stop moves to the entry after TP1, so
+    # abs(entry - stop) would be zero from then on and the runner would book 0R.
+    risk = float(t.get("risk_pips") or 0.0) * PIP or abs(entry - stop)
+    r1 = float(t.get("r1", TP1_R))
+    hours = int(t.get("runner_hours", RUNNER_HOURS))
+    opened = _parse_dt(t.get("opened_at")) or now
+    deadline = opened + timedelta(hours=hours)
+    dl_ts = int(deadline.timestamp())
+    bar_after = int(t.get("bar_after") or (int(t.get("confirm_bar") or 0) + BAR_SEC))
+    bars = sorted((c for c in (m5 or [])
+                   if getattr(c, "complete", True)
+                   and int(c.t) >= bar_after and int(c.t) < dl_ts),
+                  key=lambda c: int(c.t))
+    orig_status = t.get("status")
+    half = bool(t.get("half_done"))
+    best_r = float(t.get("best_r") or 0.0)
+    last_price = entry
+    moved = False
+
+    for c in bars:
+        ts = int(c.t)
+        close_ts = ts + BAR_SEC
+        hi, lo = float(c.h), float(c.l)
+        if is_buy:
+            adverse = lo <= stop + _EPS
+            target = hi >= tp1 - _EPS
+            back = lo <= entry + _EPS
+            fav = (hi - entry) / risk if risk > 0 else 0.0
+        else:
+            adverse = hi >= stop - _EPS
+            target = lo <= tp1 + _EPS
+            back = hi >= entry - _EPS
+            fav = (entry - lo) / risk if risk > 0 else 0.0
+        last_price = float(c.c)
+        if risk > 0 and fav > best_r + _EPS:
+            best_r = round(fav, 2)
+            moved = True
+        if not half:
+            if adverse:
+                return _finish(t, stop, "SL", -1.0, close_ts, False, best_r, now)
+            if target:
+                half = True
+                stop = entry
+                t["stop"] = round(entry, 5)
+                t["half_done"] = True
+                t["status"] = "TP1_HIT"
+                t["tp1_hit_at"] = _iso_ts(close_ts)
+                moved = True
+                if back:
+                    return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
+        elif adverse:
+            return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
+
+    if now >= deadline:
+        if risk > 0:
+            runner = ((last_price - entry) if is_buy else (entry - last_price)) / risk
+        else:
+            runner = 0.0
+        gross = (0.5 * r1 + 0.5 * runner) if half else runner
+        return _finish(t, last_price, "TIME", gross, dl_ts, half, best_r, now)
+
+    if moved or t.get("status") != orig_status:
+        t["best_r"] = round(best_r, 2)
+        t["updated_at"] = now.isoformat()
+    return t
+
+
+def _r_txt(r) -> str:
+    try:
+        return f"{float(r):+.2f}R"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_trade_update(trade: dict, kind: str) -> str:
+    """Telegram message for a tracked harmonic trade's state change.
+
+    kind "TP1": the first target is hit - close half, move the stop to break-even.
+    kind "CLOSED": the trade is over; exit_kind says how (SL / BE / TIME).
+    """
+    pair = notify._pair(str(trade.get("symbol", "")))
+    side = "🟢 BUY" if trade.get("side") == "BUY" else "🔴 SELL"
+    name = notify._esc(str(trade.get("name") or "фігура"))
+    entry = notify._f5(trade.get("entry"))
+    stop = notify._f5(trade.get("stop"))
+    r1 = float(trade.get("r1", TP1_R))
+    hours = int(trade.get("runner_hours", RUNNER_HOURS))
+    dur = _duration(trade.get("opened_at"), trade.get("closed_at") or trade.get("updated_at"))
+    lines = [
+        f"<b>{notify._esc(pair)} {side} · {name}</b>",
+        "<i>Гармоніка · бот веде цю угоду окремо від ALSR</i>",
+        "",
+    ]
+    if kind == "TP1":
+        lines += [
+            f"✅ <b>TP1 {notify._f5(trade.get('tp1'))} — +{r1:.1f}R</b>",
+            "",
+            f"Закрийте половину позиції і перенесіть стоп на вхід {entry} (беззбиток).",
+            f"Зафіксовано +{r1 / 2:.2f}R; решта йде до беззбитку або {hours} год, потім по ринку.",
+        ]
+        tail = " · ".join(x for x in (f"Вхід {entry}", f"тривалість {dur}" if dur else "") if x)
+    else:
+        ek = str(trade.get("exit_kind") or "")
+        px = notify._f5(trade.get("exit_price"))
+        r_txt = _r_txt(trade.get("r_result"))
+        if ek == "SL":
+            lines += [
+                f"🛑 <b>Стоп {px} — угоду закрито</b>",
+                "",
+                f"Ціна зачепила стоп. Результат: <b>{r_txt}</b>.",
+                f"Вхід {entry} · стоп {stop} · ризик {float(trade.get('risk_pips') or 0):.1f} pips.",
+            ]
+        elif ek == "BE":
+            lines += [
+                "➖ <b>Беззбиток — угоду закрито</b>",
+                "",
+                f"Після TP1 стоп стояв на вході {entry}; ціна повернулась і закрила решту позиції.",
+                f"Результат: <b>{r_txt}</b> (+{r1 / 2:.2f}R зафіксовано на TP1).",
+            ]
+        else:  # TIME
+            lines += [
+                f"⌛ <b>{hours} год — угоду закрито по ринку</b>",
+                "",
+                f"Час вийшов, решту закрито за ціною {px}.",
+                f"Результат: <b>{r_txt}</b>"
+                + (f" (+{r1 / 2:.2f}R зафіксовано на TP1)." if trade.get("half_done") else "."),
+            ]
+        tail = " · ".join(x for x in (f"Вхід {entry}", f"тривалість {dur}" if dur else "") if x)
+    if tail:
+        lines += ["", f"<i>{notify._esc(tail)} · {notify._esc(str(trade.get('id') or ''))}</i>"]
+    return "\n".join(lines)
+
+
+def required_messages(trade: dict) -> list[tuple[str, str, str]]:
+    """Every update this trade's saved state requires, as (key, kind, text).
+
+    Derived from the state, not from the event that happened this scan, so a scan
+    that never ran (free instance asleep) or a Telegram failure does not lose the
+    message: the next scan sees the gap and sends it. Keys are idempotent, so a
+    message already delivered is never repeated.
+    """
+    tid = str(trade.get("id") or "")
+    out: list[tuple[str, str, str]] = []
+    if trade.get("half_done"):
+        out.append((f"harmonic-update:{tid}:TP1", "TP1", format_trade_update(trade, "TP1")))
+    if trade.get("status") == "CLOSED":
+        out.append((f"harmonic-update:{tid}:CLOSED", "CLOSED", format_trade_update(trade, "CLOSED")))
+    return out
+
+
+def open_trade_for(store, symbol: str) -> dict | None:
+    """The tracked harmonic trade currently open on this pair, if any."""
+    try:
+        rows = store.list_harmonic_trades(statuses=list(OPEN_STATES), limit=20)
+    except Exception:  # noqa: BLE001 - a broken store must not stop the scan
+        return None
+    sym = str(symbol).upper()
+    for t in rows:
+        if str(t.get("symbol", "")).upper() == sym:
+            return t
+    return None
+
+
+def trade_summary_line(trade: dict) -> str:
+    """One log line for a state change of a tracked harmonic trade."""
+    tid = trade.get("id")
+    head = f"Гармоніка: {trade.get('name')} ({trade.get('side')}) {tid}"
+    status = trade.get("status")
+    if status == "TP1_HIT":
+        return f"{head} — TP1 {float(trade.get('tp1', 0)):.5f}, половину закрито, стоп на вхід"
+    if status == "CLOSED":
+        return (f"{head} — закрито ({trade.get('exit_kind')}) по {float(trade.get('exit_price') or 0):.5f}, "
+                f"результат {_r_txt(trade.get('r_result'))}")
+    return f"{head} — {status}"
+
+
+def advance_open(store, symbol: str, snap, now: datetime, send: bool = True,
+                 sender=None) -> list[str]:
+    """Advance this pair's tracked harmonic trades and send the missing updates.
+
+    Returns short notes for the scan details. It must never raise into the ALSR
+    cycle; the caller also wraps it, and storage errors are caught here and logged.
+    """
+    notes: list[str] = []
+    if snap is None:
+        return notes
+    m5 = list((getattr(snap, "candles", None) or {}).get("M5") or [])
+    now_dt = _parse_dt(now) or datetime.now(timezone.utc)
+    sym = str(symbol).upper()
+    try:
+        rows = store.list_harmonic_trades(limit=60)
+    except Exception as exc:  # noqa: BLE001
+        store.log("warn", "harmonic", f"журнал гармоніки недоступний: {exc}")
+        return notes
+    mine: list[dict] = []
+    for old in rows:
+        if str(old.get("symbol", "")).upper() != sym:
+            continue
+        t = advance_trade(old, m5, now_dt)
+        if t != old:
+            try:
+                store.save_harmonic_trade(t)
+            except Exception as exc:  # noqa: BLE001
+                store.log("error", "harmonic", f"угоду {t.get('id')} не збережено: {exc}")
+                continue
+            if t.get("status") != old.get("status") or t.get("half_done") != old.get("half_done"):
+                line = trade_summary_line(t)
+                store.log("info", "harmonic", line)
+                notes.append(line)
+            if old.get("status") in OPEN_STATES and t.get("status") == "CLOSED":
+                try:
+                    pause_line = note_closed(store, t, now_dt)
+                except Exception as exc:  # noqa: BLE001 - counter must not stop the scan
+                    pause_line = None
+                    store.log("warn", "harmonic", f"лічильник стопів: {exc}")
+                if pause_line:
+                    store.log("info", "harmonic", pause_line)
+                    notes.append(pause_line)
+        mine.append(t)
+
+    # Delivery guard: open trades, plus trades closed in the last 24 hours so a
+    # message lost to a sleeping instance or a Telegram error can still be recovered.
+    cutoff = now_dt - timedelta(hours=24)
+    for t in sorted(mine, key=lambda x: str(x.get("opened_at") or "")):
+        status = t.get("status")
+        if status not in OPEN_STATES:
+            stamp = _parse_dt(t.get("closed_at") or t.get("updated_at"))
+            if status != "CLOSED" or stamp is None or stamp < cutoff:
+                continue
+        for key, kind, text in required_messages(t):
+            if not send or sender is None:
+                continue
+            try:
+                if store.message_exists(key) or store.outbox_exists(key):
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                store.log("warn", "telegram", f"Перевірка доставки {t.get('id')}: {exc}")
+                break
+            try:
+                outcome, err = sender(key, "harmonic_update", text)
+            except Exception as exc:  # noqa: BLE001
+                outcome, err = "error", str(exc)
+            if outcome == "sent":
+                line = f"Гармоніка: оновлення {t.get('name')} ({kind}) надіслано"
+                store.log("info", "harmonic", line)
+                notes.append(line)
+            elif outcome == "error":
+                store.log("error", "harmonic", f"оновлення {t.get('id')} ({kind}): {err}")
+    return notes
+
+
+def summary(trades: list[dict]) -> dict:
+    """Stats for the harmonic book only (never mixed with the ALSR journal)."""
+    closed = [t for t in trades if t.get("status") == "CLOSED" and t.get("r_result") is not None]
+    closed.sort(key=lambda t: str(t.get("closed_at") or ""))
+    open_now = [t for t in trades if t.get("status") in OPEN_STATES]
+    wins = [t for t in closed if float(t["r_result"]) > 0]
+    losses = [t for t in closed if float(t["r_result"]) < 0]
+    flat = [t for t in closed if float(t["r_result"]) == 0]
+    total_r = sum(float(t["r_result"]) for t in closed)
+    decided = len(wins) + len(losses)
+    by_exit: dict[str, list[float]] = {}
+    for t in closed:
+        by_exit.setdefault(str(t.get("exit_kind") or "—"), []).append(float(t["r_result"]))
+    return {
+        "open": len(open_now),
+        "closed": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "flat": len(flat),
+        "win_rate_pct": round(len(wins) / decided * 100, 1) if decided else None,
+        "total_r": round(total_r, 2),
+        "expectancy_r": round(total_r / len(closed), 2) if closed else None,
+        "by_exit": [
+            {"key": k, "count": len(v), "total_r": round(sum(v), 2)}
+            for k, v in sorted(by_exit.items(), key=lambda kv: -len(kv[1]))
+        ],
+    }
+
+
+def format_summary(summary_now: dict, open_trades: list[dict] | None = None) -> str:
+    """Short Telegram block for /stats: the harmonic book, separate from ALSR."""
+    s = summary_now
+    lines = [
+        "",
+        "<b>Гармоніка (окремо від ALSR, у ліміти й статистику ALSR не входить)</b>",
+    ]
+    for t in (open_trades or [])[:3]:
+        r = t.get("r_result")
+        head = "✅ TP1, решта відкрита" if t.get("half_done") else "🔵 відкрита"
+        lines.append(
+            f"• {notify._esc(notify._pair(str(t.get('symbol', ''))))} "
+            f"{'🟢 BUY' if t.get('side') == 'BUY' else '🔴 SELL'} {notify._esc(str(t.get('name') or ''))} — "
+            f"{head} · вхід {notify._f5(t.get('entry'))}, стоп {notify._f5(t.get('stop'))}, "
+            f"TP1 {notify._f5(t.get('tp1'))}"
+        )
+    if not s.get("closed"):
+        lines.append(f"Закритих угод ще немає. Відкрито: {s.get('open', 0)}.")
+        return "\n".join(lines)
+    wr = s.get("win_rate_pct")
+    lines += [
+        f"Угод: {s['closed']} · у плюс {s['wins']} / у мінус {s['losses']} / нуль {s['flat']}",
+        f"Win rate: {f'{wr:.1f}%' if wr is not None else '—'} · "
+        f"сумарно {_r_txt(s['total_r'])} · очікування {_r_txt(s['expectancy_r'])} на угоду",
+    ]
+    if s.get("closed", 0) < 30:
+        lines.append(f"<i>Угод: {s['closed']} — це ще шум, не висновок.</i>")
+    return "\n".join(lines)

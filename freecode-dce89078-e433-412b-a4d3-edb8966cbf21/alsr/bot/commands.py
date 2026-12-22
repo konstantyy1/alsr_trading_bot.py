@@ -278,7 +278,21 @@ def handle_command(store: Store, text: str) -> str:
         for s in sorted([x for x in all_signals if x.get("resolved_at") and x.get("r_result") is not None],
                         key=lambda x: x["resolved_at"]):
             equity += equity * (ENV.risk.risk_percent / 100) * s["r_result"]
-        return notify.format_stats(all_signals, equity, ENV.risk.account_equity, ENV.risk.risk_percent)
+        text = notify.format_stats(all_signals, equity, ENV.risk.account_equity, ENV.risk.risk_percent)
+        # The harmonic book is reported separately, never mixed into the ALSR
+        # numbers above. A failure here must not stop the ALSR report.
+        try:
+            import harmonic as _harmonic
+
+            harm_trades = store.list_harmonic_trades(limit=500)
+            if harm_trades:
+                text += "\n" + _harmonic.format_summary(
+                    _harmonic.summary(harm_trades),
+                    [t for t in harm_trades if t.get("status") in _harmonic.OPEN_STATES],
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        return text
 
     if cmd == "/why":
         decisions = store.list_decisions(1)

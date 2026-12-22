@@ -15,7 +15,7 @@ from lifecycle import OPEN_STATUSES, positions_summary
 from markettime import news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
-VERSION = "2.8.25"
+VERSION = "2.8.30"
 _started_at = datetime.now(timezone.utc)
 
 # A snapshot costs 4-5 upstream requests, so cache it briefly for the dashboard.
@@ -315,6 +315,26 @@ def market_payload(store: Store) -> dict:
     }
 
 
+def _harmonic_payload(store: Store, limit: int = 40) -> dict:
+    """The harmonic indicator book, kept separate from ALSR signals everywhere.
+
+    A missing table or a broken row must not take the ALSR dashboard down with it,
+    so failures degrade to an empty book instead of raising.
+    """
+    import harmonic as H
+
+    try:
+        trades = store.list_harmonic_trades(limit=limit)
+        all_trades = trades if limit >= 500 else store.list_harmonic_trades(limit=500)
+    except Exception:  # noqa: BLE001
+        trades, all_trades = [], []
+    return {
+        "open": [t for t in trades if t.get("status") in H.OPEN_STATES],
+        "recent": trades,
+        "summary": H.summary(all_trades),
+    }
+
+
 def signals_payload(store: Store, limit: int = 40) -> dict:
     all_sigs = store.list_signals(limit=limit)
     open_sigs = [s for s in all_sigs if s.get("status") in OPEN_STATUSES]
@@ -322,6 +342,7 @@ def signals_payload(store: Store, limit: int = 40) -> dict:
         "open": open_sigs,
         "recent": all_sigs,
         "summary": positions_summary(store.list_signals(limit=500)),
+        "harmonic": _harmonic_payload(store),
     }
 
 
@@ -403,6 +424,7 @@ def stats_payload(store: Store, limit: int = 500) -> dict:
         },
         "by_setup": group("setup"),
         "by_grade": group("grade"),
+        "harmonic": _harmonic_payload(store, limit=limit),
         "disclaimer": "Віртуальний облік. Жодного наказу брокеру не надсилалось.",
     }
 

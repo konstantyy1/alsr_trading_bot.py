@@ -323,6 +323,14 @@
 
       <section>
         <div class="head">
+          <h2>Гармоніка</h2>
+          <div class="note" id="harmCount">окремо від ALSR</div>
+        </div>
+        <div id="harmonic"><p class="empty">Завантаження…</p></div>
+      </section>
+
+      <section>
+        <div class="head">
           <h2>Чому саме так</h2>
           <div class="note">журнал рішень</div>
         </div>
@@ -573,6 +581,45 @@
         <span class="mono" style="color:${color}">${esc(rTxt)}</span>
       </div>`;
     }).join("") : `<p class="empty">Історія порожня — система щойно запущена.</p>`;
+    renderHarmonic(payload.harmonic);
+  }
+
+  function renderHarmonic(h) {
+    const el = $("harmonic");
+    if (!el) return;
+    h = h || {};
+    const open = h.open || [], recent = h.recent || [], s = h.summary || {};
+    $("harmCount").textContent = `${open.length} відкрито · ${s.closed ?? 0} закрито`;
+    const col = (r) => r > 0 ? "var(--jade)" : r < 0 ? "var(--red)" : "var(--muted)";
+    const statusTxt = (t) => t.status === "CLOSED"
+      ? ({ SL: "🛑 стоп", BE: "➖ беззбиток", TIME: "⌛ 48 год" }[t.exit_kind] || "закрито")
+      : (t.half_done ? "✅ TP1 · решта відкрита" : "🔵 відкрита");
+    const px = (v) => Number(v).toFixed(5);
+    const row = (t) => {
+      const when = new Date(t.opened_at).toLocaleString("pl-PL", { timeZone: "Europe/Warsaw", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const r = t.status === "CLOSED" && t.r_result !== null && t.r_result !== undefined ? Number(t.r_result) : null;
+      const rTxt = r === null ? "у грі" : `${r > 0 ? "+" : ""}${r.toFixed(2)}R`;
+      const fixed = t.half_done ? ` · +${(Number(t.r1) / 2).toFixed(2)}R зафіксовано` : "";
+      return `<div class="row">
+        <span class="when">${esc(when)}</span>
+        <span class="body"><b>${esc(t.side)} ${esc(t.name)}</b> · ${esc(statusTxt(t))}
+          <span class="meta">вхід ${px(t.entry)} · стоп ${px(t.stop)} · TP1 ${px(t.tp1)}${fixed}</span></span>
+        <span class="mono" style="color:${r === null ? "var(--muted)" : col(r)}">${esc(rTxt)}</span>
+      </div>`;
+    };
+    const rows = [...open, ...recent.filter((t) => !open.includes(t))].slice(0, 8);
+    const stats = s.closed
+      ? `<div class="figures" style="margin-top:12px">
+          <div class="fig"><span>Закрито</span><b>${s.closed}</b></div>
+          <div class="fig"><span>У плюс / мінус</span><b>${s.wins} / ${s.losses}</b></div>
+          <div class="fig"><span>Win rate</span><b>${s.win_rate_pct == null ? "—" : s.win_rate_pct + "%"}</b></div>
+          <div class="fig"><span>Сумарно R</span><b>${s.total_r > 0 ? "+" : ""}${s.total_r}</b></div>
+          <div class="fig"><span>Очікування</span><b>${s.expectancy_r > 0 ? "+" : ""}${s.expectancy_r}R</b></div>
+        </div>`
+      : `<p class="small muted" style="margin:12px 0 0">Закритих угод гармоніки ще немає.</p>`;
+    el.innerHTML = (rows.length ? rows.map(row).join("") : `<p class="empty">Підтверджених фігур ще не було.</p>`)
+      + stats
+      + `<p class="small muted" style="margin:12px 0 0">Картки індикатора Harmonic. Бот веде ці угоди окремо: на TP1 — закрити половину і стоп у беззбиток, решта до беззбитку або 48 год. У ліміти, журнал і статистику ALSR вони не входять.</p>`;
   }
 
   function renderStats(p) {
