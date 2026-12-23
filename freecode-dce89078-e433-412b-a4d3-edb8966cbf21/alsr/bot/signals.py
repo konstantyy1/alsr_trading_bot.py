@@ -256,12 +256,12 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     if (broke_up or retest_up) and up_level and f1.structure != "bear":
         risk = max(price - (up_level - atr5 * 0.8), atr5 * 0.6)
         stop = price - risk
-        tp1, tp2 = price + risk * 2, price + risk * 3.2
+        tp1, tp2, tp3 = price + risk * 2, price + risk * 3.2, price + risk * 4.5
         cancel, invalid = _common_rules("BUY", stop)
         out.append(Candidate(
             side="BUY", setup="BREAKOUT_RETEST",
             entry_low=round(up_level, 5), entry_high=round(up_level + atr5 * 0.3, 5), trigger=up_level,
-            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
             rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
             expected_hold_min=60, max_hold_min=240,
             context=_base_context(frames, f"пробій {_fmt(up_level)}" + (" + ретест" if retest_up else ""), levels_text, liq_text),
@@ -275,12 +275,12 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     if (broke_down or retest_down) and down_level and f1.structure != "bull":
         risk = max((down_level + atr5 * 0.8) - price, atr5 * 0.6)
         stop = price + risk
-        tp1, tp2 = price - risk * 2, price - risk * 3.2
+        tp1, tp2, tp3 = price - risk * 2, price - risk * 3.2, price - risk * 4.5
         cancel, invalid = _common_rules("SELL", stop)
         out.append(Candidate(
             side="SELL", setup="BREAKOUT_RETEST",
             entry_low=round(down_level - atr5 * 0.3, 5), entry_high=round(down_level, 5), trigger=down_level,
-            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
             rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
             expected_hold_min=60, max_hold_min=240,
             context=_base_context(frames, f"пробій {_fmt(down_level)}" + (" + ретест" if retest_down else ""), levels_text, liq_text),
@@ -303,12 +303,13 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             if atr5 * 0.5 < risk < atr15 * 1.8:
                 tp1 = price + risk * 1.8 if up else price - risk * 1.8
                 tp2 = price + risk * 2.8 if up else price - risk * 2.8
+                tp3 = price + risk * 4.0 if up else price - risk * 4.0
                 cancel, invalid = _common_rules("BUY" if up else "SELL", stop)
                 out.append(Candidate(
                     side="BUY" if up else "SELL", setup="TREND_CONTINUATION",
                     entry_low=round(price - atr5 * 0.2 if up else price - atr5 * 0.1, 5),
                     entry_high=round(price + atr5 * 0.1 if up else price + atr5 * 0.2, 5),
-                    trigger=price, stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+                    trigger=price, stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
                     rr=1.8, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 1.8 / PIP, 1),
                     expected_hold_min=90, max_hold_min=240,
                     context=_base_context(frames, f"displacement {disp['dir']} ×{disp['strength']}, pullback завершено", levels_text, liq_text),
@@ -334,11 +335,12 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             continue
         tp1 = price + risk * 2 if up else price - risk * 2
         tp2 = price + risk * 3 if up else price - risk * 3
+        tp3 = price + risk * 4.5 if up else price - risk * 4.5
         cancel, invalid = _common_rules("BUY" if up else "SELL", stop)
         out.append(Candidate(
             side="BUY" if up else "SELL", setup="FVG_PULLBACK",
             entry_low=round(fvg.low, 5), entry_high=round(fvg.high, 5), trigger=price,
-            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=None,
+            stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
             rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
             expected_hold_min=60, max_hold_min=210,
             context=_base_context(frames, f"FVG {fvg.direction} {_fmt(fvg.low)}–{_fmt(fvg.high)}", levels_text, liq_text),
@@ -360,7 +362,8 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                 out.append(Candidate(
                     side="SELL", setup="REVERSAL_DAY_LEVEL",
                     entry_low=round(price - atr5 * 0.1, 5), entry_high=round(price + atr5 * 0.2, 5), trigger=price,
-                    stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price - max(risk * 2.6, day_range * 0.5), 5), tp3=None,
+                    stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price - max(risk * 2.6, day_range * 0.5), 5),
+                    tp3=round(price - max(risk * 3.5, day_range * 0.75), 5),
                     rr=round(max(risk * 1.8, day_range * 0.35) / risk, 2),
                     risk_pips=round(risk / PIP, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / PIP, 1),
                     expected_hold_min=75, max_hold_min=240,
@@ -380,7 +383,8 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                 out.append(Candidate(
                     side="BUY", setup="REVERSAL_DAY_LEVEL",
                     entry_low=round(price - atr5 * 0.2, 5), entry_high=round(price + atr5 * 0.1, 5), trigger=price,
-                    stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price + max(risk * 2.6, day_range * 0.5), 5), tp3=None,
+                    stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price + max(risk * 2.6, day_range * 0.5), 5),
+                    tp3=round(price + max(risk * 3.5, day_range * 0.75), 5),
                     rr=round(max(risk * 1.8, day_range * 0.35) / risk, 2),
                     risk_pips=round(risk / PIP, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / PIP, 1),
                     expected_hold_min=75, max_hold_min=240,

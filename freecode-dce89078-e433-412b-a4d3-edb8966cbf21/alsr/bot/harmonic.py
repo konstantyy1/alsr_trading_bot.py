@@ -60,6 +60,21 @@ CSL_K, CTP1_K, CTP2_K = 0.5, 1.0, 1.618        # chart patterns: x height
 # runners; BUY signals lost in that sample. Trend-following, not a guarantee.
 MIN_STOP_PIPS = 6.0
 TP1_R = 1.5
+# Take-profit ladder (2.9.3). TP1 stays the backtested 1.5R (close half, stop to
+# break-even). TP2/TP3 are structural targets with R floors, so they are never
+# inside noise or behind TP1:
+#   * geometry target: harmonic 0.618*AD from D (indicator TP2), chart 1.618*height;
+#   * measured move:   harmonic 1.0*AD from D, chart 2.618*height;
+#   * TP2 = max(TP2_MIN_R, geometry), TP3 = max(TP3_MIN_R, TP2 + TP3_GAP_R, measured).
+# On TP2 close 25% of the original position (half of what is left) and move the stop
+# to TP1; on TP3 close the rest. If price returns to the stop after TP2 the last
+# quarter still exits at TP1 (kind LOCK), so a TP2 fill locks >= +1.75R gross vs
+# +0.75R before. NOTE: TP2/TP3 are NOT backtested yet; TP1 and the 48h time exit
+# keep the measured behaviour. Old stored trades without tp2/tp3 keep the runner.
+TP2_MIN_R = 2.5
+TP3_MIN_R = 4.0
+TP3_GAP_R = 1.5
+CHART_TP3_K = 2.618
 RUNNER_HOURS = 48
 
 # Entry window (2.9.1). The card is sent at confirmation with the MARKET entry. If
@@ -76,7 +91,7 @@ ENTRY_WINDOW_HOURS = 12.0
 # Trade tracking (2.8.28). One M5 bar is 300 s; the entry is the close of the
 # confirming bar, so only bars starting at or after bar_after can act on the trade.
 BAR_SEC = 300
-OPEN_STATES = ("ACTIVE", "TP1_HIT")
+OPEN_STATES = ("ACTIVE", "TP1_HIT", "TP2_HIT")
 # How long (hours) an update of an already CLOSED trade is still delivered when it
 # was never sent. 24h was too short for a free instance: a cron outage over a weekend
 # meant TP1/CLOSED notices for Friday's trades were skipped on Monday even though the
@@ -429,8 +444,22 @@ def trade_plan(ev: Event, entry_price: float | None = None) -> dict:
     entry = float(entry_price if entry_price is not None else ev.price)
     risk_pips = max(abs(ev.entry - ev.stop) / PIP, MIN_STOP_PIPS)
     s = risk_pips * PIP
+    # 2.9.3 targets from the pattern itself. ev.entry is D (harmonic) or the
+    # breakout/neckline level (chart), so the leg base is recovered from the
+    # indicator stop distance: harmonic 0.13*AD, chart 0.5*height.
+    if ev.kind == "harmonic":
+        leg, meas_k = abs(ev.entry - ev.stop) / SL_K, 1.0
+    else:
+        leg, meas_k = abs(ev.entry - ev.stop) / CSL_K, CHART_TP3_K
+    r_at = lambda px: ((float(px) - entry) * d) / s if s > 0 else 0.0  # noqa: E731
+    geom_r2 = r_at(ev.tp2)
+    meas_r = r_at(ev.entry + d * meas_k * leg) if leg > 0 else 0.0
+    r2 = max(TP2_MIN_R, geom_r2)
+    r3 = max(TP3_MIN_R, r2 + TP3_GAP_R, meas_r)
     return {"entry": entry, "stop": entry - d * s, "tp1": entry + d * TP1_R * s,
-            "risk_pips": risk_pips, "r1": TP1_R, "runner_hours": RUNNER_HOURS}
+            "tp2": entry + d * r2 * s, "tp3": entry + d * r3 * s,
+            "risk_pips": risk_pips, "r1": TP1_R, "r2": r2, "r3": r3,
+            "runner_hours": RUNNER_HOURS}
 
 
 def format_alert(ev: Event, symbol: str, risk, price_now: float | None = None,
@@ -453,10 +482,13 @@ def format_alert(ev: Event, symbol: str, risk, price_now: float | None = None,
     lines += [
         "",
         f"<b>Вхід по ринку ≈ {notify._f5(plan['entry'])}</b>",
-        f"Стоп <b>{notify._f5(plan['stop'])}</b> (−{risk_pips:.1f} pips) · "
-        f"TP1 <b>{notify._f5(plan['tp1'])}</b> (+{r1:.1f}R)",
-        f"План: на TP1 закрити половину, стоп у беззбиток; решту тримати до "
-        f"{plan['runner_hours']} год — вихід по беззбитку або по ринку",
+        f"Стоп <b>{notify._f5(plan['stop'])}</b> (−{risk_pips:.1f} pips)",
+        f"TP1 <b>{notify._f5(plan['tp1'])}</b> (+{r1:.1f}R) — закрити половину, стоп у беззбиток",
+        f"TP2 <b>{notify._f5(plan['tp2'])}</b> (+{plan['r2']:.1f}R) — закрити ще 25%, стоп на TP1",
+        f"TP3 <b>{notify._f5(plan['tp3'])}</b> (+{plan['r3']:.1f}R) — закрити решту 25%",
+        f"План: на TP1 закрити половину, стоп у беззбиток; на TP2 — ще чверть і стоп на TP1; "
+        f"на TP3 — закрити решту. Якщо цілі не взяті — тримати до "
+        f"{plan['runner_hours']} год: вихід по стопу або по ринку",
         f"Вікно входу: якщо ціна відійде на ≥{ENTRY_CHASE_PIPS:g} pips від входу і повернеться "
         f"до нього протягом {ENTRY_WINDOW_HOURS:g} год (поки угода активна) — бот напише ще раз, "
         f"щоб лімітка на вході не залишилась невиконаною",
@@ -778,19 +810,25 @@ def new_trade(symbol: str, ev: Event, plan: dict, now: datetime,
         "entry": r5(entry_px),
         "stop": r5(stop_px),
         "tp1": r5(plan["tp1"]),
+        "tp2": r5(plan["tp2"]) if plan.get("tp2") is not None else None,
+        "tp3": r5(plan["tp3"]) if plan.get("tp3") is not None else None,
         "risk_pips": round(risk_pips, 2),
         "r1": float(plan.get("r1", TP1_R)),
+        "r2": float(plan.get("r2", TP2_MIN_R)),
+        "r3": float(plan.get("r3", TP3_MIN_R)),
         "runner_hours": int(plan.get("runner_hours", RUNNER_HOURS)),
         "spread_pips": round(float(spread_pips or 0.0), 2),
         "d_price": r5(ev.d_price),
         "trend_note": trend_note or "",
         "half_done": False,
+        "tp2_done": False,
         "best_r": 0.0,
         "entry_far": False,
         "entry_far_at": None,
         "entry_reopen": False,
         "entry_reopen_at": None,
         "tp1_hit_at": None,
+        "tp2_hit_at": None,
         "exit_price": None,
         "exit_kind": None,
         "closed_at": None,
@@ -869,6 +907,14 @@ def advance_trade(trade: dict, m5, now: datetime,
                   key=lambda c: int(c.t))
     orig_status = t.get("status")
     half = bool(t.get("half_done"))
+    q2 = bool(t.get("tp2_done"))
+    tp2 = float(t["tp2"]) if t.get("tp2") is not None else None
+    tp3 = float(t["tp3"]) if t.get("tp3") is not None else None
+    r2 = float(t.get("r2", TP2_MIN_R))
+    r3 = float(t.get("r3", TP3_MIN_R))
+    ladder = tp2 is not None
+    locked_gross = 0.5 * r1 + 0.25 * r2 + 0.25 * r1
+    full_gross = 0.5 * r1 + 0.25 * r2 + 0.25 * r3
     best_r = float(t.get("best_r") or 0.0)
     last_price = entry
     moved = False
@@ -895,20 +941,50 @@ def advance_trade(trade: dict, m5, now: datetime,
             adverse = lo <= stop + _EPS
             target = hi >= tp1 - _EPS
             back = lo <= entry + _EPS
+            ret1 = lo <= tp1 + _EPS
+            hit2 = tp2 is not None and hi >= tp2 - _EPS
+            hit3 = tp3 is not None and hi >= tp3 - _EPS
             fav = (hi - entry) / risk if risk > 0 else 0.0
         else:
             adverse = hi >= stop - _EPS
             target = lo <= tp1 + _EPS
             back = hi >= entry - _EPS
+            ret1 = hi >= tp1 - _EPS
+            hit2 = tp2 is not None and lo <= tp2 + _EPS
+            hit3 = tp3 is not None and lo <= tp3 + _EPS
             fav = (entry - lo) / risk if risk > 0 else 0.0
         last_price = float(c.c)
         if risk > 0 and fav > best_r + _EPS:
             best_r = round(fav, 2)
             moved = True
-        if not half:
-            if adverse:
+        # Stop is checked first on every bar (intrabar order is unknowable).
+        if adverse:
+            if not half:
                 return _finish(t, stop, "SL", -1.0, close_ts, False, best_r, now)
-            if target:
+            if q2:
+                return _finish(t, tp1, "LOCK", locked_gross, close_ts, True, best_r, now)
+            return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
+        if not half:
+            if ladder and hit3:
+                t["half_done"] = True
+                t["tp2_done"] = True
+                t["tp1_hit_at"] = _iso_ts(close_ts)
+                t["tp2_hit_at"] = _iso_ts(close_ts)
+                return _finish(t, tp3, "TP3", full_gross, close_ts, True, best_r, now)
+            if ladder and hit2:
+                half = True
+                q2 = True
+                stop = tp1
+                t["stop"] = round(tp1, 5)
+                t["half_done"] = True
+                t["tp2_done"] = True
+                t["status"] = "TP2_HIT"
+                t["tp1_hit_at"] = _iso_ts(close_ts)
+                t["tp2_hit_at"] = _iso_ts(close_ts)
+                moved = True
+                if ret1:
+                    return _finish(t, tp1, "LOCK", locked_gross, close_ts, True, best_r, now)
+            elif target:
                 half = True
                 stop = entry
                 t["stop"] = round(entry, 5)
@@ -918,8 +994,24 @@ def advance_trade(trade: dict, m5, now: datetime,
                 moved = True
                 if back:
                     return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
-        elif adverse:
-            return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
+        elif not q2:
+            if ladder and hit3:
+                t["tp2_done"] = True
+                t["tp2_hit_at"] = _iso_ts(close_ts)
+                return _finish(t, tp3, "TP3", full_gross, close_ts, True, best_r, now)
+            if ladder and hit2:
+                q2 = True
+                stop = tp1
+                t["stop"] = round(tp1, 5)
+                t["tp2_done"] = True
+                t["status"] = "TP2_HIT"
+                t["tp2_hit_at"] = _iso_ts(close_ts)
+                moved = True
+                if ret1:
+                    return _finish(t, tp1, "LOCK", locked_gross, close_ts, True, best_r, now)
+        else:
+            if ladder and hit3:
+                return _finish(t, tp3, "TP3", full_gross, close_ts, True, best_r, now)
 
         if not half and entry_reopen_at is None:
             # `back` = this bar touches the entry. It counts as a RETURN only if an
@@ -943,10 +1035,16 @@ def advance_trade(trade: dict, m5, now: datetime,
             runner = ((last_price - entry) if is_buy else (entry - last_price)) / risk
         else:
             runner = 0.0
-        gross = (0.5 * r1 + 0.5 * runner) if half else runner
+        if half and q2:
+            gross = 0.5 * r1 + 0.25 * r2 + 0.25 * runner
+        elif half:
+            gross = 0.5 * r1 + 0.5 * runner
+        else:
+            gross = runner
         return _finish(t, last_price, "TIME", gross, dl_ts, half, best_r, now)
 
-    if moved or t.get("status") != orig_status:
+    if moved or t.get("status") != orig_status or t.get("tp2_done") != trade.get("tp2_done"):
+        t["tp2_done"] = q2
         t["best_r"] = round(best_r, 2)
         t["entry_far"] = entry_far
         t["entry_far_at"] = _iso_ts(far_ts) if far_ts is not None else None
@@ -967,7 +1065,8 @@ def format_trade_update(trade: dict, kind: str) -> str:
     """Telegram message for a tracked harmonic trade's state change.
 
     kind "TP1": the first target is hit - close half, move the stop to break-even.
-    kind "CLOSED": the trade is over; exit_kind says how (SL / BE / TIME).
+    kind "TP2": the second target is hit - close a quarter more, stop to TP1.
+    kind "CLOSED": the trade is over; exit_kind says how (SL / BE / LOCK / TP3 / TIME).
     """
     pair = notify._pair(str(trade.get("symbol", "")))
     side = "🟢 BUY" if trade.get("side") == "BUY" else "🔴 SELL"
@@ -990,6 +1089,19 @@ def format_trade_update(trade: dict, kind: str) -> str:
             f"Зафіксовано +{r1 / 2:.2f}R; решта йде до беззбитку або {hours} год, потім по ринку.",
         ]
         tail = " · ".join(x for x in (f"Вхід {entry}", f"тривалість {dur}" if dur else "") if x)
+    elif kind == "TP2":
+        r2 = float(trade.get("r2", TP2_MIN_R))
+        tp2 = notify._f5(trade.get("tp2"))
+        tp3 = notify._f5(trade.get("tp3")) if trade.get("tp3") is not None else "—"
+        lines += [
+            f"✅ <b>TP2 {tp2} — +{r2:.1f}R</b>",
+            "",
+            f"Закрийте ще 25% позиції (половину залишку) і перенесіть стоп на TP1 "
+            f"{notify._f5(trade.get('tp1'))}.",
+            f"Зафіксовано +{0.5 * r1 + 0.25 * r2:.2f}R; останні 25% йдуть до TP3 {tp3}, "
+            f"стопу на TP1 або {hours} год.",
+        ]
+        tail = " · ".join(x for x in (f"Вхід {entry}", f"тривалість {dur}" if dur else "") if x)
     else:
         ek = str(trade.get("exit_kind") or "")
         px = notify._f5(trade.get("exit_price"))
@@ -1008,13 +1120,35 @@ def format_trade_update(trade: dict, kind: str) -> str:
                 f"Після TP1 стоп стояв на вході {entry}; ціна повернулась і закрила решту позиції.",
                 f"Результат: <b>{r_txt}</b> (+{r1 / 2:.2f}R зафіксовано на TP1).",
             ]
+        elif ek == "TP3":
+            r2 = float(trade.get("r2", TP2_MIN_R))
+            r3 = float(trade.get("r3", TP3_MIN_R))
+            lines += [
+                f"🎯 <b>TP3 {px} — угоду закрито</b>",
+                "",
+                "Усі три цілі взято, позицію закрито повністю.",
+                f"Результат: <b>{r_txt}</b> (TP1 +{r1:.1f}R × 50% · TP2 +{r2:.1f}R × 25% · "
+                f"TP3 +{r3:.1f}R × 25%).",
+            ]
+        elif ek == "LOCK":
+            r2 = float(trade.get("r2", TP2_MIN_R))
+            lines += [
+                "🔒 <b>Стоп на TP1 — угоду закрито</b>",
+                "",
+                f"Після TP2 стоп стояв на TP1 {notify._f5(trade.get('tp1'))}; ціна повернулась "
+                f"і закрила останні 25%.",
+                f"Результат: <b>{r_txt}</b> (TP1 +{r1 / 2:.2f}R · TP2 +{r2 / 4:.2f}R · "
+                f"решта на TP1 +{r1 / 4:.2f}R).",
+            ]
         else:  # TIME
+            fixed = ((f"TP1 +{r1 / 2:.2f}R, TP2 +{float(trade.get('r2', TP2_MIN_R)) / 4:.2f}R "
+                      f"зафіксовано") if trade.get("tp2_done")
+                     else (f"+{r1 / 2:.2f}R зафіксовано на TP1" if trade.get("half_done") else ""))
             lines += [
                 f"⌛ <b>{hours} год — угоду закрито по ринку</b>",
                 "",
                 f"Час вийшов, решту закрито за ціною {px}.",
-                f"Результат: <b>{r_txt}</b>"
-                + (f" (+{r1 / 2:.2f}R зафіксовано на TP1)." if trade.get("half_done") else "."),
+                f"Результат: <b>{r_txt}</b>" + (f" ({fixed})." if fixed else "."),
             ]
         tail = " · ".join(x for x in (f"Вхід {entry}", f"тривалість {dur}" if dur else "") if x)
     if tail:
@@ -1070,6 +1204,8 @@ def required_messages(trade: dict) -> list[tuple[str, str, str]]:
     out: list[tuple[str, str, str]] = []
     if trade.get("half_done"):
         out.append((f"harmonic-update:{tid}:TP1", "TP1", format_trade_update(trade, "TP1")))
+    if trade.get("tp2_done"):
+        out.append((f"harmonic-update:{tid}:TP2", "TP2", format_trade_update(trade, "TP2")))
     if trade.get("status") == "CLOSED":
         out.append((f"harmonic-update:{tid}:CLOSED", "CLOSED", format_trade_update(trade, "CLOSED")))
     if trade.get("status") == "ACTIVE" and trade.get("entry_reopen"):
@@ -1097,6 +1233,9 @@ def trade_summary_line(trade: dict) -> str:
     status = trade.get("status")
     if status == "TP1_HIT":
         return f"{head} — TP1 {float(trade.get('tp1', 0)):.5f}, половину закрито, стоп на вхід"
+    if status == "TP2_HIT":
+        return (f"{head} — TP2 {float(trade.get('tp2') or 0):.5f}, ще 25% закрито, "
+                f"стоп на TP1 {float(trade.get('tp1', 0)):.5f}")
     if status == "CLOSED":
         return (f"{head} — закрито ({trade.get('exit_kind')}) по {float(trade.get('exit_price') or 0):.5f}, "
                 f"результат {_r_txt(trade.get('r_result'))}")
@@ -1146,6 +1285,7 @@ def advance_open(store, symbol: str, snap, now: datetime, send: bool = True,
                 store.log("error", "harmonic", f"угоду {t.get('id')} не збережено: {exc}")
                 continue
             if (t.get("status") != old.get("status") or t.get("half_done") != old.get("half_done")
+                    or t.get("tp2_done") != old.get("tp2_done")
                     or t.get("entry_reopen") != old.get("entry_reopen")):
                 line = trade_summary_line(t)
                 store.log("info", "harmonic", line)
@@ -1231,7 +1371,8 @@ def format_summary(summary_now: dict, open_trades: list[dict] | None = None) -> 
     ]
     for t in (open_trades or [])[:3]:
         r = t.get("r_result")
-        head = "✅ TP1, решта відкрита" if t.get("half_done") else "🔵 відкрита"
+        head = ("✅ TP2, решта відкрита" if t.get("tp2_done")
+                else ("✅ TP1, решта відкрита" if t.get("half_done") else "🔵 відкрита"))
         lines.append(
             f"• {notify._esc(notify._pair(str(t.get('symbol', ''))))} "
             f"{'🟢 BUY' if t.get('side') == 'BUY' else '🔴 SELL'} {notify._esc(str(t.get('name') or ''))} — "

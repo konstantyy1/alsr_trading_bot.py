@@ -3919,6 +3919,80 @@ def test_harmonic_trade_plan() -> tuple[bool, str]:
                 f"SELL stop {p_sell['stop']:.5f} tp1 {p_sell['tp1']:.5f}")
 
 
+def test_harmonic_tp_ladder() -> tuple[bool, str]:
+    """2.9.3: TP1 -> TP2 -> TP3 ladder with partial closes and a moving stop.
+
+    TP1 = 1.5R (close 50%, stop to entry), TP2 = max(2.5R, 0.618*AD) (close 25%,
+    stop to TP1), TP3 = max(4.0R, TP2+1.5R, 1.0*AD) (close the last 25%).
+    A return to TP1 after TP2 locks +0.5*r1 + 0.25*r2 + 0.25*r1 (kind LOCK), the
+    48h exit keeps the fixed parts, a stored trade without tp2/tp3 stays 2-step,
+    and the required messages are TP1, TP2, CLOSED in that order.
+    """
+    import harmonic as H
+
+    candles = _zz_candles()
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    p = H.trade_plan(ev, 1.10200)
+    opened = datetime.fromtimestamp(ev.at + H.BAR_SEC, tz=timezone.utc)
+    tr = H.new_trade("EURUSD=X", ev, p, opened, spread_pips=1.2, entry=1.10200)
+    t0 = tr["bar_after"]
+    entry, tp1, tp2, tp3 = p["entry"], p["tp1"], p["tp2"], p["tp3"]
+    r1, r2, r3 = p["r1"], p["r2"], p["r3"]
+    risk = abs(entry - p["stop"])
+
+    def bar(dt, o, h, l, c):
+        return _c(t0 + dt, o, h, l, c, True)
+
+    b1 = bar(0, entry, tp1 + 0.0002, entry + 0.00006, tp1 + 0.0001)
+    s1 = H.advance_trade(tr, [b1], opened + timedelta(minutes=10))
+    b2 = bar(300, tp1, tp2 + 0.0002, tp1 + 0.00006, tp2)
+    s2 = H.advance_trade(s1, [b1, b2], opened + timedelta(minutes=20))
+    b3 = bar(600, tp2, tp3 + 0.0002, tp2 - 0.00005, tp3)
+    s3 = H.advance_trade(s2, [b1, b2, b3], opened + timedelta(minutes=30))
+    lock_bar = bar(600, tp2, tp2 + 0.0001, tp1 - 0.0001, tp1)
+    s_lock = H.advance_trade(s2, [b1, b2, lock_bar], opened + timedelta(minutes=30))
+    s_time = H.advance_trade(s2, [b1, b2], opened + timedelta(hours=48, minutes=1))
+    want_lock = 0.5 * r1 + 0.25 * r2 + 0.25 * r1
+    want_full = 0.5 * r1 + 0.25 * r2 + 0.25 * r3
+    runner = (b2.c - entry) / risk
+    want_time = 0.5 * r1 + 0.25 * r2 + 0.25 * runner
+    old = {k: v for k, v in s1.items()
+           if k not in ("tp2", "tp3", "r2", "r3", "tp2_done", "tp2_hit_at")}
+    old["status"] = "TP1_HIT"
+    old_be = H.advance_trade(old, [b1, bar(300, tp1, tp1 + 0.0001, entry - 0.0001, entry)],
+                             opened + timedelta(minutes=20))
+    keys2 = [k for k, _, _ in H.required_messages(s2)]
+    keys3 = [k for k, _, _ in H.required_messages(s3)]
+    card = H.format_alert(ev, "EURUSD=X", ENV.risk, entry, trend_note="H4 бичачий, H1 бичачий")
+    ok = (p["tp1"] < p["tp2"] < p["tp3"]
+          and abs(r1 - H.TP1_R) < 1e-9
+          and r2 >= H.TP2_MIN_R - 1e-9 and r3 >= r2 + H.TP3_GAP_R - 1e-9
+          and abs(tp2 - (entry + r2 * risk)) < 1e-9
+          and s1["status"] == "TP1_HIT" and not s1["tp2_done"] and abs(s1["stop"] - entry) < 1e-9
+          and s2["status"] == "TP2_HIT" and s2["tp2_done"]
+          and abs(s2["stop"] - round(tp1, 5)) < 1e-9 and s2["r_result"] is None
+          and s3["status"] == "CLOSED" and s3["exit_kind"] == "TP3"
+          and abs(s3["r_gross"] - want_full) < 1e-4 and abs(s3["exit_price"] - round(tp3, 5)) < 1e-9
+          and s_lock["status"] == "CLOSED" and s_lock["exit_kind"] == "LOCK"
+          and abs(s_lock["r_gross"] - want_lock) < 1e-4
+          and abs(s_lock["exit_price"] - round(tp1, 5)) < 1e-9
+          and s_time["status"] == "CLOSED" and s_time["exit_kind"] == "TIME"
+          and abs(s_time["r_gross"] - want_time) < 1e-4
+          and old_be["status"] == "CLOSED" and old_be["exit_kind"] == "BE"
+          and abs(old_be["r_gross"] - 0.5 * H.TP1_R) < 1e-9
+          and keys2 == [f"harmonic-update:{tr['id']}:TP1", f"harmonic-update:{tr['id']}:TP2"]
+          and keys3[-1] == f"harmonic-update:{tr['id']}:CLOSED"
+          and all(x in card for x in (f"TP2 <b>{tp2:.5f}</b>", f"TP3 <b>{tp3:.5f}</b>",
+                                      f"+{r2:.1f}R", f"+{r3:.1f}R", "TP1")))
+    return ok, (f"r2={r2:.2f} tp2={tp2:.5f}, r3={r3:.2f} tp3={tp3:.5f}, "
+                f"TP2={s2['status']}, TP3={s3.get('exit_kind')} {s3.get('r_gross')}, "
+                f"LOCK={s_lock.get('exit_kind')} {s_lock.get('r_gross')}, "
+                f"time={s_time.get('r_gross')}")
+
+
 def _mirror(candles, m: float = 1.10) -> list:
     """Mirror candles around `m`: highs and lows swap, so a Bull setup becomes the
     same setup as a Bear one (Bear Bat instead of Bull Bat)."""
@@ -4921,6 +4995,7 @@ TESTS = [
     ("Scan checks each pair separately", test_scan_checks_each_pair_separately),
     ("Harmonic Bat rules and trade plan", test_harmonic_bat_rules_and_plan),
     ("Harmonic card plan: market entry, 6-pip stop floor, 1.5R TP1", test_harmonic_trade_plan),
+    ("Harmonic TP ladder: TP1/TP2/TP3, partial closes, LOCK", test_harmonic_tp_ladder),
     ("Harmonic alert card is sent once", test_harmonic_alert_card_and_once),
     ("Harmonic alert waits for the closed bar", test_harmonic_alert_waits_for_closed_bar),
     ("Harmonic trade lifecycle: TP1, BE, SL, 48h, messages once", test_harmonic_trade_lifecycle),
