@@ -432,8 +432,9 @@ def route_ping(environ, start_response):
     full market fetch that can take seconds. A keep-alive service with a short timeout
     reads a slow answer as a failure, disables the job after enough of them, and then
     nothing wakes the instance at all - which is exactly how the bot went quiet. Waking
-    the process is all that is needed: the scheduler started by `_boot` runs the real
-    scan by itself ten seconds later.
+    the process is all that is needed: `_boot` starts the scheduler and (2.9.2) kicks a
+    catch-up scan immediately when the last success is stale, so the answer stays
+    instant while the scan runs in the background.
     """
     body = b"ok"
     start_response("200 OK", [
@@ -730,6 +731,15 @@ def _boot(environ) -> None:
             _STORE.log("info", "scheduler", "Планувальник піднявся разом із сервісом")
     except Exception as exc:  # noqa: BLE001 - never block a request on the scheduler
         _STORE.log("warn", "scheduler", f"Не вдалось запустити планувальник: {exc}")
+    # 2.9.2: any request can be the one that woke a sleeping instance - including the
+    # external keep-alive GET /ping and /health. The scheduler thread waits before its
+    # first tick; a catch-up here scans at once when the last success is stale, so a
+    # missed TP1/CLOSED notice goes out within seconds of the wake-up, not minutes
+    # later (or never, if the wake-up request was the only one for a while).
+    try:
+        scheduler.catch_up(_STORE)
+    except Exception:  # noqa: BLE001 - catch-up must never block a request
+        pass
 
 
 def application(environ, start_response):

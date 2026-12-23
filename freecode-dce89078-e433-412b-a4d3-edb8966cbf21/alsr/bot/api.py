@@ -15,7 +15,7 @@ from lifecycle import OPEN_STATUSES, positions_summary
 from markettime import news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
-VERSION = "2.8.30"
+VERSION = "2.9.2"
 _started_at = datetime.now(timezone.utc)
 
 # A snapshot costs 4-5 upstream requests, so cache it briefly for the dashboard.
@@ -335,6 +335,26 @@ def _harmonic_payload(store: Store, limit: int = 40) -> dict:
     }
 
 
+def _ibs_payload(store: Store, limit: int = 40) -> dict:
+    """The IBS Nasdaq 100 book, kept separate from ALSR and harmonic everywhere.
+
+    A missing table or a broken row must not take the dashboard down with it, so
+    failures degrade to an empty book instead of raising.
+    """
+    import ibs as I
+
+    try:
+        trades = store.list_ibs_trades(limit=limit)
+        all_trades = trades if limit >= 500 else store.list_ibs_trades(limit=500)
+    except Exception:  # noqa: BLE001
+        trades, all_trades = [], []
+    return {
+        "open": [t for t in trades if t.get("status") in I.OPEN_STATES],
+        "recent": trades,
+        "summary": I.summary(all_trades),
+    }
+
+
 def signals_payload(store: Store, limit: int = 40) -> dict:
     all_sigs = store.list_signals(limit=limit)
     open_sigs = [s for s in all_sigs if s.get("status") in OPEN_STATUSES]
@@ -343,6 +363,7 @@ def signals_payload(store: Store, limit: int = 40) -> dict:
         "recent": all_sigs,
         "summary": positions_summary(store.list_signals(limit=500)),
         "harmonic": _harmonic_payload(store),
+        "ibs": _ibs_payload(store),
     }
 
 
@@ -425,6 +446,7 @@ def stats_payload(store: Store, limit: int = 500) -> dict:
         "by_setup": group("setup"),
         "by_grade": group("grade"),
         "harmonic": _harmonic_payload(store, limit=limit),
+        "ibs": _ibs_payload(store, limit=limit),
         "disclaimer": "Віртуальний облік. Жодного наказу брокеру не надсилалось.",
     }
 

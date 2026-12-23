@@ -562,29 +562,52 @@ def run_scan(store: Store, *, send: bool = True) -> ScanResult:
             # is sent on that pair - one trade at a time, like ALSR - and the updates
             # (TP1, close) come from the saved state, so a missed scan does not lose them.
             harm_symbol = next((s for s in symbols if s.upper() == ENV.harmonic_symbol), None)
-            if harm_symbol and ENV.enable_harmonic and snaps.get(harm_symbol) is not None:
+            if harm_symbol and ENV.enable_harmonic:
                 try:
                     import harmonic as _harmonic
 
-                    harm_snap = snaps[harm_symbol]
+                    # advance_open also runs when the snapshot is missing: TP1/CLOSED
+                    # texts come from the saved trade state and must go out even if
+                    # the market feed is down. Only a new card needs live bars.
+                    harm_snap = snaps.get(harm_symbol)
                     harm_send = send and telegram_ready(store)
                     harm_sender = lambda key, kind, text: _send_once(store, key, kind, text, at=now)
                     result.details.extend(_harmonic.advance_open(
                         store, harm_symbol, harm_snap, now,
-                        send=harm_send, sender=harm_sender))
-                    notes = _harmonic.notify_confirmed(
-                        store, harm_symbol, harm_snap, now, ENV.risk,
-                        send=harm_send,
-                        sender=harm_sender,
-                        frames=snapshot_frames(harm_snap),
-                        trend_tfs=ENV.harmonic_trend_tfs.split(","),
-                        require_trend=ENV.harmonic_trend,
-                        open_trade=_harmonic.open_trade_for(store, harm_symbol),
-                        patterns=ENV.harmonic_patterns.split(","),
-                    )
-                    result.details.extend(notes)
+                        send=harm_send, sender=harm_sender,
+                        chase_pips=ENV.harmonic_chase_pips,
+                        window_hours=ENV.harmonic_entry_window_hours))
+                    if harm_snap is not None:
+                        notes = _harmonic.notify_confirmed(
+                            store, harm_symbol, harm_snap, now, ENV.risk,
+                            send=harm_send,
+                            sender=harm_sender,
+                            frames=snapshot_frames(harm_snap),
+                            trend_tfs=ENV.harmonic_trend_tfs.split(","),
+                            require_trend=ENV.harmonic_trend,
+                            open_trade=_harmonic.open_trade_for(store, harm_symbol),
+                            patterns=ENV.harmonic_patterns.split(","),
+                        )
+                        result.details.extend(notes)
                 except Exception as exc:  # noqa: BLE001
                     store.log("warn", "harmonic", f"помилка: {exc}")
+
+            # 1c) IBS Nasdaq 100 (^NDX): a daily swing setup with its own book.
+            # It fetches ^NDX itself (M5 only while a trade is open, daily only
+            # inside the 15:55 NY window), spends no ALSR slot and its failure
+            # must never break the ALSR cycle.
+            if ENV.enable_ibs:
+                try:
+                    import ibs as _ibs
+
+                    ibs_send = send and telegram_ready(store)
+                    ibs_sender = lambda key, kind, text: _send_once(store, key, kind, text, at=now)
+                    result.details.extend(_ibs.advance_open(
+                        store, now, send=ibs_send, sender=ibs_sender))
+                    result.details.extend(_ibs.maybe_entry(
+                        store, now, ENV, send=ibs_send, sender=ibs_sender))
+                except Exception as exc:  # noqa: BLE001
+                    store.log("warn", "ibs", f"помилка: {exc}")
 
             # 2) News + calendar.
             events: list[dict] = []

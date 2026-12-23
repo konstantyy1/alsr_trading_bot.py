@@ -62,10 +62,27 @@ MIN_STOP_PIPS = 6.0
 TP1_R = 1.5
 RUNNER_HOURS = 48
 
+# Entry window (2.9.1). The card is sent at confirmation with the MARKET entry. If
+# the owner reads it after price has already left that entry ("price was already
+# lower and the limit was not filled"), a limit order at the planned entry never
+# fills and the move to TP1 is missed. So while the trade is still ACTIVE the bot
+# watches for price to first move ENTRY_CHASE_PIPS away from the entry (either
+# direction) and then to touch the entry again within ENTRY_WINDOW_HOURS of the card;
+# it then sends ONE "entry open again" ping per trade (key ...:ENTRY). This never
+# changes the plan or the trade status - it only says the planned price is back.
+ENTRY_CHASE_PIPS = 2.0
+ENTRY_WINDOW_HOURS = 12.0
+
 # Trade tracking (2.8.28). One M5 bar is 300 s; the entry is the close of the
 # confirming bar, so only bars starting at or after bar_after can act on the trade.
 BAR_SEC = 300
 OPEN_STATES = ("ACTIVE", "TP1_HIT")
+# How long (hours) an update of an already CLOSED trade is still delivered when it
+# was never sent. 24h was too short for a free instance: a cron outage over a weekend
+# meant TP1/CLOSED notices for Friday's trades were skipped on Monday even though the
+# keys are idempotent and the owner had never seen them. 7 days covers a realistic
+# outage without resurrecting trades from months ago.
+DELIVERY_GUARD_HOURS = 168
 # Circuit breaker (2.8.29): after this many consecutive FULL stops (-1.00R) the
 # harmonic book stops announcing new cards for PAUSE_HOURS hours. The trade that
 # made the streak is already closed, so its updates (BE/TP1) are not affected - only
@@ -440,6 +457,9 @@ def format_alert(ev: Event, symbol: str, risk, price_now: float | None = None,
         f"TP1 <b>{notify._f5(plan['tp1'])}</b> (+{r1:.1f}R)",
         f"План: на TP1 закрити половину, стоп у беззбиток; решту тримати до "
         f"{plan['runner_hours']} год — вихід по беззбитку або по ринку",
+        f"Вікно входу: якщо ціна відійде на ≥{ENTRY_CHASE_PIPS:g} pips від входу і повернеться "
+        f"до нього протягом {ENTRY_WINDOW_HOURS:g} год (поки угода активна) — бот напише ще раз, "
+        f"щоб лімітка на вході не залишилась невиконаною",
         "",
         f"Ризик {float(risk.risk_percent):g}% = {amount:.2f} USD → ≈{lots:.2f} лота "
         f"(10 USD/pip за лот)",
@@ -662,11 +682,23 @@ def notify_confirmed(store, symbol: str, snap, now, risk, *, send: bool = True,
             notes.append(summary)
             continue
         text = format_alert(ev, symbol, risk, price_now, trend_note=trend_note)
+        key = alert_key(symbol, ev)
         try:
-            outcome, err = sender(alert_key(symbol, ev), "harmonic", text)
+            outcome, err = sender(key, "harmonic", text)
         except Exception as exc:  # noqa: BLE001 - one alert must not break the scan
             outcome, err = "error", str(exc)
-        if outcome == "sent":
+        # A card that failed to send right now is kept in the outbox and retried
+        # later; the trade must be saved from that moment too, otherwise the retried
+        # card is the last message the owner ever gets for it (no TP1, no close).
+        # A failure BEFORE queueing (claim/storage error) leaves no trade: the next
+        # scan re-evaluates the still-fresh pattern and tries the card again.
+        queued = False
+        if outcome == "error":
+            try:
+                queued = bool(store.outbox_exists(key))
+            except Exception:  # noqa: BLE001 - a broken store must not break the scan
+                queued = False
+        if outcome == "sent" or queued:
             trade = new_trade(symbol, ev, plan, now, spread_pips=spread_pips,
                               trend_note=trend_note, entry=price_now)
             try:
@@ -674,7 +706,11 @@ def notify_confirmed(store, symbol: str, snap, now, risk, *, send: bool = True,
                     store.save_harmonic_trade(trade)
             except Exception as exc:  # noqa: BLE001 - a card went out; log the rest
                 store.log("warn", "harmonic", f"угоду {trade['id']} не збережено: {exc}")
-            store.log("info", "harmonic", summary)
+            if outcome == "sent":
+                store.log("info", "harmonic", summary)
+            else:
+                store.log("warn", "harmonic",
+                          f"{summary}: картку відправлено в чергу ({err}), угоду взято на супровід")
             notes.append(summary)
         elif outcome == "error":
             store.log("error", "harmonic", f"{summary}: {err}")
@@ -750,6 +786,10 @@ def new_trade(symbol: str, ev: Event, plan: dict, now: datetime,
         "trend_note": trend_note or "",
         "half_done": False,
         "best_r": 0.0,
+        "entry_far": False,
+        "entry_far_at": None,
+        "entry_reopen": False,
+        "entry_reopen_at": None,
         "tp1_hit_at": None,
         "exit_price": None,
         "exit_kind": None,
@@ -785,7 +825,9 @@ def _finish(t: dict, exit_price: float, exit_kind: str, gross: float, close_ts: 
     return t
 
 
-def advance_trade(trade: dict, m5, now: datetime) -> dict:
+def advance_trade(trade: dict, m5, now: datetime,
+                  chase_pips: float = ENTRY_CHASE_PIPS,
+                  window_hours: float = ENTRY_WINDOW_HOURS) -> dict:
     """Advance one harmonic trade with closed M5 candles. Pure: returns a copy.
 
     Same rules as the card plan and the backtest:
@@ -798,7 +840,11 @@ def advance_trade(trade: dict, m5, now: datetime) -> dict:
       * after TP1 the rest closes when price returns to the entry (BE, gross
         0.5*r1) or at the first scan after runner_hours, at the close of the last
         bar before the limit (TIME, gross 0.5*r1 + 0.5*runner or just the runner);
-      * spread is charged on a winning trade only (net_result), like ALSR.
+      * spread is charged on a winning trade only (net_result), like ALSR;
+      * entry window (2.9.1, ACTIVE trades only): if an earlier bar had left the
+        entry by chase_pips (either direction) and a later bar touches the entry
+        again within window_hours of the card, entry_reopen becomes True (one
+        "entry open again" ping, see required_messages). Never changes the plan.
     """
     t = dict(trade)
     if t.get("status") not in OPEN_STATES:
@@ -826,6 +872,20 @@ def advance_trade(trade: dict, m5, now: datetime) -> dict:
     best_r = float(t.get("best_r") or 0.0)
     last_price = entry
     moved = False
+    # Entry window (2.9.1): informational state only - stop, tp1 and status are
+    # untouched; it just lets the bot ping once that the planned entry is available.
+    chase = max(0.0, float(chase_pips)) * PIP
+    window_sec = max(0.0, float(window_hours)) * 3600.0
+    entry_far = bool(t.get("entry_far"))
+    entry_reopen = bool(t.get("entry_reopen"))
+    entry_reopen_at = t.get("entry_reopen_at")
+    # Close time of the bar that first went `chase` away, so a replay of that same
+    # bar (advance_trade always replays from bar_after) is never mistaken for a return.
+    far_dt = _parse_dt(t.get("entry_far_at"))
+    far_ts = int(far_dt.timestamp()) if far_dt is not None else None
+    # The window is measured by the returning bar's close, not by scan time, so a
+    # scan that ran late (instance asleep) still reports a return inside the window.
+    opened_ts = int(opened.timestamp())
 
     for c in bars:
         ts = int(c.t)
@@ -861,6 +921,23 @@ def advance_trade(trade: dict, m5, now: datetime) -> dict:
         elif adverse:
             return _finish(t, entry, "BE", 0.5 * r1, close_ts, True, best_r, now)
 
+        if not half and entry_reopen_at is None:
+            # `back` = this bar touches the entry. It counts as a RETURN only if an
+            # EARLIER bar (ts >= far_ts) had left the entry by `chase`; a bar that
+            # both leaves and touches (or touches right after the card) is not one.
+            if (back and entry_far and not entry_reopen and far_ts is not None
+                    and ts >= far_ts and close_ts <= opened_ts + window_sec):
+                entry_reopen = True
+                entry_reopen_at = _iso_ts(close_ts)
+                moved = True
+            if chase > 0 and (hi >= entry + chase - _EPS or lo <= entry - chase + _EPS):
+                if not entry_far:
+                    entry_far = True
+                    moved = True
+                if far_ts is None:
+                    far_ts = close_ts
+                    moved = True
+
     if now >= deadline:
         if risk > 0:
             runner = ((last_price - entry) if is_buy else (entry - last_price)) / risk
@@ -871,6 +948,10 @@ def advance_trade(trade: dict, m5, now: datetime) -> dict:
 
     if moved or t.get("status") != orig_status:
         t["best_r"] = round(best_r, 2)
+        t["entry_far"] = entry_far
+        t["entry_far_at"] = _iso_ts(far_ts) if far_ts is not None else None
+        t["entry_reopen"] = entry_reopen
+        t["entry_reopen_at"] = entry_reopen_at
         t["updated_at"] = now.isoformat()
     return t
 
@@ -941,6 +1022,42 @@ def format_trade_update(trade: dict, kind: str) -> str:
     return "\n".join(lines)
 
 
+def format_entry_open(trade: dict) -> str:
+    """2.9.1: the one-time ping when the planned entry is available again.
+
+    Sent while the trade is still ACTIVE, after price had moved ENTRY_CHASE_PIPS
+    away from the entry and a later closed M5 bar touched the entry again within
+    ENTRY_WINDOW_HOURS. The plan does not change: the message only says a limit
+    order at the entry would have been filled on that bar, so the move to TP1 is
+    not missed when the card was read too late.
+    """
+    pair = notify._pair(str(trade.get("symbol", "")))
+    side = "🟢 BUY" if trade.get("side") == "BUY" else "🔴 SELL"
+    name = notify._esc(str(trade.get("name") or "фігура"))
+    entry = notify._f5(trade.get("entry"))
+    stop = notify._f5(trade.get("stop"))
+    tp1 = notify._f5(trade.get("tp1"))
+    risk_pips = float(trade.get("risk_pips") or 0.0)
+    r1 = float(trade.get("r1", TP1_R))
+    at = _parse_dt(trade.get("entry_reopen_at"))
+    at_txt = f" ({warsaw_str(at)} за Варшавою)" if at else ""
+    lines = [
+        f"<b>{notify._esc(pair)} {side} · {name}</b>",
+        "<i>Гармоніка · бот веде цю угоду окремо від ALSR</i>",
+        "",
+        f"↩️ <b>Ціна повернулась до входу {entry}{notify._esc(at_txt)} — "
+        f"вікно входу знову відкрите</b>",
+        "",
+        f"Вхід: {entry} · стоп {stop} (−{risk_pips:.1f} pips) · TP1 {tp1} (+{r1:.1f}R)",
+        "Бар M5 знову торкнувся запланованого входу, поки угода активна: лімітка на цьому "
+        "рівні була б виконана. Якщо ціна досі біля входу — план той самий: на TP1 закрити "
+        "половину, стоп у беззбиток.",
+        "",
+        f"<i>Повідомлення лише про цю угоду · {notify._esc(str(trade.get('id') or ''))}</i>",
+    ]
+    return "\n".join(lines)
+
+
 def required_messages(trade: dict) -> list[tuple[str, str, str]]:
     """Every update this trade's saved state requires, as (key, kind, text).
 
@@ -955,6 +1072,8 @@ def required_messages(trade: dict) -> list[tuple[str, str, str]]:
         out.append((f"harmonic-update:{tid}:TP1", "TP1", format_trade_update(trade, "TP1")))
     if trade.get("status") == "CLOSED":
         out.append((f"harmonic-update:{tid}:CLOSED", "CLOSED", format_trade_update(trade, "CLOSED")))
+    if trade.get("status") == "ACTIVE" and trade.get("entry_reopen"):
+        out.append((f"harmonic-update:{tid}:ENTRY", "ENTRY", format_entry_open(trade)))
     return out
 
 
@@ -981,22 +1100,30 @@ def trade_summary_line(trade: dict) -> str:
     if status == "CLOSED":
         return (f"{head} — закрито ({trade.get('exit_kind')}) по {float(trade.get('exit_price') or 0):.5f}, "
                 f"результат {_r_txt(trade.get('r_result'))}")
+    if status == "ACTIVE" and trade.get("entry_reopen"):
+        return (f"{head} — ціна повернулась до входу {float(trade.get('entry') or 0):.5f}, "
+                f"вікно входу відкрите знову")
     return f"{head} — {status}"
 
 
 def advance_open(store, symbol: str, snap, now: datetime, send: bool = True,
-                 sender=None) -> list[str]:
+                 sender=None, chase_pips: float | None = None,
+                 window_hours: float | None = None) -> list[str]:
     """Advance this pair's tracked harmonic trades and send the missing updates.
 
     Returns short notes for the scan details. It must never raise into the ALSR
     cycle; the caller also wraps it, and storage errors are caught here and logged.
+    chase_pips / window_hours override the entry window (2.9.1); None = module default.
     """
     notes: list[str] = []
-    if snap is None:
-        return notes
-    m5 = list((getattr(snap, "candles", None) or {}).get("M5") or [])
+    # A missing snapshot must NOT stop pending updates: TP1/CLOSED texts are derived
+    # from the saved trade state, not from the bars of this scan. Only the state
+    # advancement needs M5; the delivery loop below runs even when the feed is down.
+    m5 = list((getattr(snap, "candles", None) or {}).get("M5") or []) if snap is not None else []
     now_dt = _parse_dt(now) or datetime.now(timezone.utc)
     sym = str(symbol).upper()
+    chase = ENTRY_CHASE_PIPS if chase_pips is None else float(chase_pips)
+    win = ENTRY_WINDOW_HOURS if window_hours is None else float(window_hours)
     try:
         rows = store.list_harmonic_trades(limit=60)
     except Exception as exc:  # noqa: BLE001
@@ -1006,14 +1133,20 @@ def advance_open(store, symbol: str, snap, now: datetime, send: bool = True,
     for old in rows:
         if str(old.get("symbol", "")).upper() != sym:
             continue
-        t = advance_trade(old, m5, now_dt)
+        # Without M5 bars nothing may advance the trade: advance_trade([]) would still
+        # apply the 48h time exit at the entry price and corrupt the result.
+        if not m5:
+            mine.append(old)
+            continue
+        t = advance_trade(old, m5, now_dt, chase_pips=chase, window_hours=win)
         if t != old:
             try:
                 store.save_harmonic_trade(t)
             except Exception as exc:  # noqa: BLE001
                 store.log("error", "harmonic", f"угоду {t.get('id')} не збережено: {exc}")
                 continue
-            if t.get("status") != old.get("status") or t.get("half_done") != old.get("half_done"):
+            if (t.get("status") != old.get("status") or t.get("half_done") != old.get("half_done")
+                    or t.get("entry_reopen") != old.get("entry_reopen")):
                 line = trade_summary_line(t)
                 store.log("info", "harmonic", line)
                 notes.append(line)
@@ -1028,9 +1161,10 @@ def advance_open(store, symbol: str, snap, now: datetime, send: bool = True,
                     notes.append(pause_line)
         mine.append(t)
 
-    # Delivery guard: open trades, plus trades closed in the last 24 hours so a
-    # message lost to a sleeping instance or a Telegram error can still be recovered.
-    cutoff = now_dt - timedelta(hours=24)
+    # Delivery guard: open trades, plus trades closed in the last DELIVERY_GUARD_HOURS
+    # so a message lost to a sleeping instance or a Telegram error can still be
+    # recovered after a long outage.
+    cutoff = now_dt - timedelta(hours=DELIVERY_GUARD_HOURS)
     for t in sorted(mine, key=lambda x: str(x.get("opened_at") or "")):
         status = t.get("status")
         if status not in OPEN_STATES:

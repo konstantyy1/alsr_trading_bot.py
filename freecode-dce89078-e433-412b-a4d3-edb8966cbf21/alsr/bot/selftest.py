@@ -4468,6 +4468,425 @@ def test_harmonic_trend_filter() -> tuple[bool, str]:
                 f"фільтр вимкнено={len(s_off)}")
 
 
+def test_harmonic_delivery_without_feed_or_crash() -> tuple[bool, str]:
+    """2.9.2: harmonic updates must arrive even when the feed or the first send fails.
+
+    * advance_open with snap=None (market data down) STILL sends a pending update
+      from the saved state (TP1 of a trade already marked TP1_HIT);
+    * with no M5 bars an ACTIVE/TP1 trade is not advanced (in particular, no 48h
+      time exit at the entry price that would fabricate a result);
+    * a card that failed to send and was queued in the outbox still creates the
+      tracked trade, so its TP1/CLOSED updates are not lost;
+    * a card that failed BEFORE queueing leaves no trade, so the fresh pattern is
+      tried again on the next scan.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()[:81]              # Bull Bat confirmed on bar 79
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    now = datetime.now(timezone.utc)
+    plan = H.trade_plan(ev, 1.10200)
+    opened = datetime.fromtimestamp(ev.at + H.BAR_SEC, tz=timezone.utc)
+    tr = H.new_trade("EURUSD=X", ev, plan, opened, spread_pips=1.2, entry=1.10200)
+    tp = dict(tr, status="TP1_HIT", half_done=True, stop=round(1.10200, 5),
+              tp1_hit_at=(opened + timedelta(minutes=5)).isoformat(),
+              updated_at=(opened + timedelta(minutes=5)).isoformat())
+
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    sent: list[tuple[str, str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, kind, text))
+        return "sent", None
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = type("Q", (), {"mid": 1.10200})()
+        return s
+
+    def failing_sender(key, kind, text):
+        # mirrors scan._send_once: claim, fail to deliver, release, queue
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        store.release_message(key)
+        store.outbox_add(key, kind, text, None, "test: telegram down")
+        return "error", "test: telegram down"
+
+    def broken_sender(key, kind, text):
+        return "error", "test: storage down"
+
+    saved_min = H.MIN_BARS
+    H.MIN_BARS = 60
+    try:
+        store.save_harmonic_trade(tp)
+        late = opened + timedelta(hours=72)
+        # (1) no snapshot at all, 72h later: TP1 still goes out, no fabricated close
+        n1 = H.advance_open(store, "EURUSD=X", None, late, send=True, sender=sender)
+        after1 = store.get_harmonic_trade(tr["id"])
+        # (2) empty M5: still no time exit, nothing repeated
+        n2 = H.advance_open(store, "EURUSD=X", snap_with([]), late + timedelta(minutes=2),
+                            send=True, sender=sender)
+        after2 = store.get_harmonic_trade(tr["id"])
+        tp_keys = [k for k, _, _ in sent]
+
+        # (3) card queued in the outbox -> the trade is tracked from that moment
+        frames = _trend_frames("bull", "bull")
+        n3 = H.notify_confirmed(store, "EURUSD=X", snap_with(candles), now, ENV.risk,
+                                send=True, sender=failing_sender, frames=frames)
+        tracked = H.open_trade_for(store, "EURUSD=X")
+        queued = store.outbox_exists(H.alert_key("EURUSD=X", ev))
+
+        # (4) card failed before queueing -> no trade, pattern can be retried
+        db2 = tempfile.mktemp(suffix=".db")
+        store2 = _store.Store(sqlite_path=db2)
+        try:
+            n4 = H.notify_confirmed(store2, "EURUSD=X", snap_with(candles), now, ENV.risk,
+                                    send=True, sender=broken_sender, frames=frames)
+            untracked = store2.list_harmonic_trades(limit=10)
+        finally:
+            try:
+                os.remove(db2)
+            except OSError:
+                pass
+    finally:
+        H.MIN_BARS = saved_min
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    ok = (len(tp_keys) == 1 and tp_keys[0] == f"harmonic-update:{tr['id']}:TP1"
+          and not n2 and after1["status"] == "TP1_HIT" and after2["status"] == "TP1_HIT"
+          and not after1.get("closed_at") and not after2.get("closed_at")
+          and tracked is not None and tracked["id"] == tr["id"]
+          and tracked["status"] == "ACTIVE" and queued
+          and len(n3) == 1 and untracked == [] and len(n4) == 0)
+    return ok, (f"TP1 без фіду={tp_keys}, статус={after1['status']}/{after2['status']}, "
+                f"угода з черги={bool(tracked)}, без черги={len(untracked)}")
+
+
+def test_harmonic_entry_window() -> tuple[bool, str]:
+    """2.9.1: an ACTIVE harmonic trade pings once when the planned entry is back.
+
+    The card is sent at confirmation with the market entry. If price first moved
+    ENTRY_CHASE_PIPS away from the entry and a later closed M5 bar touched the entry
+    again within ENTRY_WINDOW_HOURS, the bot sends ONE "entry open again" message
+    (key harmonic-update:<id>:ENTRY), and only while the trade is still ACTIVE:
+      * far then return -> entry_reopen + one ENTRY message, no repeat next scan;
+      * touch without leaving first -> no ping; leave and touch on one bar -> no ping;
+      * TP1 hit before the return -> no ping; return after the window -> no ping;
+      * chase override (5 pips) -> a 3-pip move is not "far", no ping;
+      * a closed trade never pings; the card itself mentions the entry window.
+    """
+    import harmonic as H
+    import store as _store
+
+    candles = _zz_candles()[:81]              # Bull Bat confirmed on bar 79 (BUY)
+    evs = H.scan_confirmed(candles)
+    if not evs:
+        return False, "немає події"
+    ev = evs[0]
+    if ev.side != "BUY":
+        return False, f"очікувався BUY, отримано {ev.side}"
+    entry = 1.10200
+    plan = H.trade_plan(ev, entry)
+    stop, tp1 = plan["stop"], plan["tp1"]
+    opened = datetime.fromtimestamp(ev.at + H.BAR_SEC, tz=timezone.utc)
+    tr = H.new_trade("EURUSD=X", ev, plan, opened, spread_pips=1.2, entry=entry)
+    t0 = tr["bar_after"]
+    chase = H.ENTRY_CHASE_PIPS * H.PIP          # 2 pips
+
+    def bar(dt, o, h, l, c, complete=True):
+        return _c(t0 + dt, o, h, l, c, complete)
+
+    # (1) far then return: price drops chase below the entry, a later bar comes back
+    far = bar(0, entry - 0.0001, entry - 0.00005, entry - chase - 0.0001, entry - chase)
+    back = bar(300, entry - 0.00010, entry + 0.00002, entry - 0.00012, entry - 0.00005)
+    t_far = H.advance_trade(tr, [far], opened + timedelta(minutes=5))
+    # replaying the far bar with the saved state must NOT count as a return
+    t_far_replay = H.advance_trade(t_far, [far], opened + timedelta(minutes=8))
+    t_back = H.advance_trade(t_far, [far, back], opened + timedelta(minutes=10))
+
+    # (2) touch without leaving first -> not a return
+    near = bar(0, entry - 0.00003, entry + 0.00001, entry - 0.00004, entry)
+    t_near = H.advance_trade(tr, [near], opened + timedelta(minutes=5))
+    # (3) leave and touch inside one bar -> not a return
+    same = bar(0, entry, entry + 0.00001, entry - chase - 0.0001, entry)
+    t_same = H.advance_trade(tr, [same], opened + timedelta(minutes=5))
+    # (4) TP1 before the return, then back to the entry -> BE, never ENTRY
+    tp_bar = bar(0, entry, tp1 + 0.0002, entry + 0.00006, entry + 0.0005)
+    ret_after_tp = bar(300, entry + 0.0005, entry + 0.00008, entry - 0.00005, entry)
+    t_tp = H.advance_trade(tr, [tp_bar], opened + timedelta(minutes=5))
+    t_tp_be = H.advance_trade(t_tp, [tp_bar, ret_after_tp], opened + timedelta(minutes=10))
+    # (5) return after the entry window -> no ping
+    late_back = bar(12 * 3600, entry - 0.0001, entry + 0.00002, entry - chase - 0.0001,
+                    entry - 0.00005)
+    t_late = H.advance_trade(tr, [far, late_back], opened + timedelta(hours=12, minutes=5))
+    # (6) chase override: 5 pips is more than the 3-pip move, so nothing is "far"
+    t_chase = H.advance_trade(tr, [far, back], opened + timedelta(minutes=10), chase_pips=5.0)
+    # (7) a closed trade never pings, even with entry_reopen left in its state
+    stop_bar = bar(600, entry - 0.0002, entry - 0.00015, stop - 0.0002, stop - 0.0001)
+    t_closed = H.advance_trade(t_back, [far, back, stop_bar], opened + timedelta(minutes=15))
+
+    keys = lambda t: [k for k, _, _ in H.required_messages(t)]   # noqa: E731
+    card = H.format_alert(ev, "EURUSD=X", ENV.risk, entry, trend_note="H4 бичачий, H1 бичачий")
+
+    # (8) delivery through advance_open: one ENTRY message, not repeated next scan
+    db = tempfile.mktemp(suffix=".db")
+    store = _store.Store(sqlite_path=db)
+    sent: list[tuple[str, str, str]] = []
+
+    def sender(key, kind, text):
+        if not store.claim_message(key, kind, None):
+            return "skipped", None
+        sent.append((key, kind, text))
+        return "sent", None
+
+    def snap_with(m5):
+        s = type("Snap", (), {})()
+        s.candles = {"M5": m5}
+        s.quote = None
+        return s
+
+    try:
+        store.save_harmonic_trade(tr)
+        n1 = H.advance_open(store, "EURUSD=X", snap_with([far]),
+                            opened + timedelta(minutes=5), send=True, sender=sender)
+        early_sent = len(sent)
+        n2 = H.advance_open(store, "EURUSD=X", snap_with([far, back]),
+                            opened + timedelta(minutes=10), send=True, sender=sender)
+        n3 = H.advance_open(store, "EURUSD=X", snap_with([far, back]),
+                            opened + timedelta(minutes=12), send=True, sender=sender)
+        saved = store.get_harmonic_trade(tr["id"])
+    finally:
+        try:
+            os.remove(db)
+        except OSError:
+            pass
+
+    entry_key = f"harmonic-update:{tr['id']}:ENTRY"
+    txt = sent[0][2] if sent else ""
+    ok = (t_far["entry_far"] and not t_far["entry_reopen"] and bool(t_far["entry_far_at"])
+          and not t_far_replay["entry_reopen"] and t_far_replay["entry_far"]
+          and t_back["entry_reopen"] and bool(t_back["entry_reopen_at"])
+          and t_back["status"] == "ACTIVE" and t_back["stop"] == tr["stop"]
+          and abs(t_back["stop"] - stop) < 1e-5
+          and not t_near["entry_reopen"] and not t_same["entry_reopen"]
+          and t_same["entry_far"]
+          and t_tp["status"] == "TP1_HIT" and not t_tp["entry_reopen"]
+          and keys(t_tp) == [f"harmonic-update:{tr['id']}:TP1"]
+          and t_tp_be["status"] == "CLOSED" and t_tp_be["exit_kind"] == "BE"
+          and entry_key not in keys(t_tp_be)
+          and t_late["entry_far"] and not t_late["entry_reopen"]
+          and not t_chase["entry_far"] and not t_chase["entry_reopen"]
+          and t_closed["status"] == "CLOSED" and entry_key not in keys(t_closed)
+          and keys(t_back) == [entry_key]
+          and all(x in card for x in ("Вікно входу", "≥2 pips", "12 год"))
+          and not n1 and early_sent == 0
+          and len(n2) == 2 and any("вікно входу" in x for x in n2)
+          and any("ENTRY" in x for x in n2) and not n3
+          and len(sent) == 1 and sent[0][0] == entry_key and sent[0][1] == "harmonic_update"
+          and saved["entry_reopen"] is True and saved["status"] == "ACTIVE"
+          and all(x in txt for x in ("Ціна повернулась до входу 1.10200", "вікно входу",
+                                     f"стоп {tr['stop']:.5f}", f"TP1 {tr['tp1']:.5f}",
+                                     "−7.9 pips", "лімітка", "половину", "беззбиток")))
+    return ok, (f"far={t_far['entry_far']}, reopen={t_back['entry_reopen']}, "
+                f"replay={t_far_replay['entry_reopen']}, "
+                f"near={t_near['entry_reopen']}, same={t_same['entry_reopen']}, "
+                f"tp={t_tp['status']}, late={t_late['entry_reopen']}, "
+                f"chase5={t_chase['entry_reopen']}, closed={t_closed['status']}, "
+                f"sent={len(sent)}, notes={len(n2)}/{len(n3)}")
+
+
+def test_ibs_daily_strategy() -> tuple[bool, str]:
+    """2.9.0: IBS Nasdaq 100 daily setup - entry once a day, filters, exits, own book.
+
+    Synthetic ^NDX: 220 rising daily bars (price above SMA200) and M5 sessions in
+    New York time. Checks the rule end to end on pure functions + a temp SQLite:
+      * 15:55 NY, IBS < 0.10, price > SMA200 -> exactly one card, trade saved,
+        a second scan the same NY day does nothing;
+      * IBS >= 0.10 -> no card; price below SMA200 -> no card;
+      * next session IBS > 0.9 -> CLOSED by IBS with a positive R;
+      * a dip to the stop -> SL at the stop price; 10 neutral sessions -> TIME;
+        a Friday neutral session -> FRI (prop guard: flat before the weekend);
+      * an open trade blocks a new entry; the /stats block is separate from ALSR.
+    """
+    import types as _types
+    import ibs as I
+    import store as _store
+    from datafeed import Candle
+    from markettime import NY
+
+    def day_ts(day: str, hh: int, mm: int) -> int:
+        y, m, d = (int(x) for x in day.split("-"))
+        return int(datetime(y, m, d, hh, mm, tzinfo=NY).timestamp())
+
+    def daily_bars(end_day: str, n: int = 220, step: float = 10.0, start: float = 20000.0) -> list[dict]:
+        out: list[dict] = []
+        d = datetime.strptime(end_day, "%Y-%m-%d")
+        days: list[str] = []
+        while len(days) < n:
+            if d.weekday() < 5:
+                days.append(d.strftime("%Y-%m-%d"))
+            d -= timedelta(days=1)
+        days.reverse()
+        for i, ds in enumerate(days):
+            c = start + i * step
+            out.append({"date": ds, "o": c - 5, "h": c + 100, "l": c - 100, "c": c})
+        return out
+
+    def lin(points: list[tuple[int, float]], last: int = 77) -> list[float]:
+        out = [points[0][1]] * (last + 1)
+        for (i0, v0), (i1, v1) in zip(points, points[1:]):
+            for i in range(i0, i1 + 1):
+                out[i] = v0 + (v1 - v0) * (i - i0) / max(i1 - i0, 1)
+        return out
+
+    def m5_day(day: str, vals: list[float]) -> list:
+        """One M5 session 09:30-15:55 NY (77 bars, last bar 15:50-15:55)."""
+        t0 = day_ts(day, 9, 30)
+        out = []
+        prev = vals[0]
+        for i in range(77):
+            c = vals[i + 1]
+            out.append(Candle(t0 + i * 300, prev, max(prev, c) + 0.5, min(prev, c) - 0.5, c, 0.0, True))
+            prev = c
+        return out
+
+    def env_with(**kw):
+        base = dict(enable_ibs=True, ibs_symbol="^NDX", ibs_threshold=0.10, ibs_window_min=10,
+                    ibs_trend_filter=True, ibs_exit_threshold=0.90, ibs_max_hold=10,
+                    ibs_stop_atr=2.0, ibs_cost_pct=0.05, ibs_close_friday=True, risk=ENV.risk)
+        base.update(kw)
+        return _types.SimpleNamespace(**base)
+
+    def fresh():
+        db = tempfile.mktemp(suffix=".db")
+        return db, _store.Store(sqlite_path=db)
+
+    def sender_for(st, out):
+        def sender(key, kind, text):
+            if not st.claim_message(key, kind, None):
+                return "skipped", None
+            out.append((key, text))
+            return "sent", None
+        return sender
+
+    mon, tue = "2026-12-21", "2026-12-22"
+    now_mon = datetime(2026, 12, 21, 20, 58, tzinfo=timezone.utc)
+    now_tue = datetime(2026, 12, 22, 20, 58, tzinfo=timezone.utc)
+    daily = daily_bars("2026-12-18")
+    p_entry = lin([(0, 22100), (59, 22200), (77, 21960)])
+    p_neutral = lin([(0, 21960), (20, 21900), (50, 22000), (77, 21950)])
+    p_ibs_exit = lin([(0, 21960), (20, 21900), (77, 22050)])
+    p_stop = lin([(0, 21960), (10, 21900), (30, 21400), (77, 21600)])
+    m5_mon = m5_day(mon, p_entry)
+    errs: list[str] = []
+    banks: list[str] = []
+    try:
+        # A. entry once per NY day
+        db, st = fresh()
+        banks.append(db)
+        sent: list = []
+        env = env_with()
+        n1 = I.maybe_entry(st, now_mon, env, send=True, sender=sender_for(st, sent), m5=m5_mon, daily=daily)
+        t1 = I.open_trade_for(st, "^NDX")
+        n2 = I.maybe_entry(st, now_mon, env, send=True, sender=sender_for(st, sent), m5=m5_mon, daily=daily)
+        if not (len(n1) == 1 and len(sent) == 1 and sent[0][0] == f"ibs:^NDX:{mon}"):
+            errs.append(f"entry: notes={len(n1)} sent={len(sent)}")
+        if not (t1 and t1["status"] == "ACTIVE" and abs(t1["entry"] - 21960.0) < 0.01
+                and t1["ibs"] < 0.10 and t1["stop"] < t1["entry"] and t1["risk_points"] > 0):
+            errs.append(f"trade: {None if not t1 else (t1['entry'], t1['stop'], round(t1['ibs'], 3))}")
+        if len(n2) != 0 or len(sent) != 1:
+            errs.append(f"second call same day: notes={len(n2)} sent={len(sent)}")
+        if sent and ("Nasdaq 100" not in sent[0][1] or "у ліміти й журнал ALSR не входить" not in sent[0][1]):
+            errs.append("card text")
+
+        # B. IBS exit next session
+        if t1:
+            m5_tue = m5_day(tue, p_ibs_exit)
+            t2 = I.advance_trade(t1, m5_mon + m5_tue, now_tue)
+            if not (t2["status"] == "CLOSED" and t2["exit_kind"] == "IBS"
+                    and t2["hold_days"] == 1 and t2["r_result"] > 0):
+                errs.append(f"ibs exit: {t2['status']} {t2['exit_kind']} {t2['r_result']}")
+            # C. stop hit
+            t3 = I.advance_trade(t1, m5_mon + m5_day(tue, p_stop), now_tue)
+            if not (t3["status"] == "CLOSED" and t3["exit_kind"] == "SL"
+                    and abs(t3["exit_price"] - t1["stop"]) < 0.01 and t3["r_result"] < -1.0):
+                errs.append(f"stop: {t3['status']} {t3['exit_kind']} {t3['exit_price']} vs {t1['stop']}")
+            # D. max hold TIME (close_friday off)
+            days10 = ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28", "2026-12-29",
+                      "2026-12-30", "2026-12-31", "2027-01-04", "2027-01-05", "2027-01-06"]
+            m5_10 = list(m5_mon)
+            for d in days10:
+                m5_10 += m5_day(d, p_neutral)
+            t4 = I.advance_trade(t1, m5_10, datetime(2027, 1, 6, 21, 2, tzinfo=timezone.utc), close_friday=False)
+            if not (t4["status"] == "CLOSED" and t4["exit_kind"] == "TIME" and t4["hold_days"] == 10):
+                errs.append(f"time: {t4['status']} {t4['exit_kind']} {t4['hold_days']}")
+            # E. Friday guard (prop): Tue, Wed, Thu neutral, Friday neutral -> FRI
+            fri_days = ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
+            m5_fri = list(m5_mon)
+            for d in fri_days:
+                m5_fri += m5_day(d, p_neutral)
+            t5 = I.advance_trade(t1, m5_fri, datetime(2026, 12, 25, 21, 2, tzinfo=timezone.utc), close_friday=True)
+            if not (t5["status"] == "CLOSED" and t5["exit_kind"] == "FRI" and t5["hold_days"] == 4):
+                errs.append(f"friday: {t5['status']} {t5['exit_kind']} {t5['hold_days']}")
+
+            # F. open trade blocks a new entry on the next day
+            sent2: list = []
+            n3 = I.maybe_entry(st, now_tue, env, send=True, sender=sender_for(st, sent2),
+                               m5=m5_mon + m5_day(tue, p_ibs_exit), daily=daily)
+            if not (len(sent2) == 0 and len(n3) == 1 and "вже є відкрита угода" in n3[0]):
+                errs.append(f"blocked by open: notes={n3} sent={len(sent2)}")
+
+            # G. stats block and close message key
+            st.save_ibs_trade(t2)
+            sm = I.summary(st.list_ibs_trades(limit=50))
+            txt = I.format_summary(sm, [])
+            keys = [k for k, _, _ in I.required_messages(t2)]
+            if not (sm["closed"] == 1 and sm["wins"] == 1 and sm["total_r"] > 0
+                    and "IBS Nasdaq" in txt and "окремо від ALSR" in txt
+                    and keys == [f"ibs-update:{t2['id']}:CLOSED"]):
+                errs.append(f"summary: {sm} keys={keys}")
+
+        # H. no signal when IBS >= threshold
+        db2, st2 = fresh()
+        banks.append(db2)
+        sent3: list = []
+        n4 = I.maybe_entry(st2, now_mon, env, send=True, sender=sender_for(st2, sent3),
+                           m5=m5_day(mon, p_neutral), daily=daily)
+        n5 = I.maybe_entry(st2, now_mon, env, send=True, sender=sender_for(st2, sent3),
+                           m5=m5_day(mon, p_neutral), daily=daily)
+        if not (len(sent3) == 0 and len(n4) == 1 and "умова входу не виконана" in n4[0] and len(n5) == 0):
+            errs.append(f"ibs>=thr: notes={n4} second={len(n5)} sent={len(sent3)}")
+
+        # I. no signal below SMA200
+        db3, st3 = fresh()
+        banks.append(db3)
+        sent4: list = []
+        falling = daily_bars("2026-12-18", step=-10.0, start=25000.0)
+        n6 = I.maybe_entry(st3, now_mon, env, send=True, sender=sender_for(st3, sent4),
+                           m5=m5_mon, daily=falling)
+        if not (len(sent4) == 0 and len(n6) == 1 and "фільтр тренду" in n6[0]):
+            errs.append(f"below sma200: notes={n6} sent={len(sent4)}")
+    finally:
+        for b in banks:
+            try:
+                os.remove(b)
+            except OSError:
+                pass
+    return (not errs), ("; ".join(errs) if errs else
+                        "вхід раз на день, IBS/SL/TIME/FRI-виходи, фільтри, блокування, /stats окремо")
+
+
 TESTS = [
     ("DST offsets (London/NY)", test_dst_offsets),
     ("Europe/Warsaw display", test_warsaw_display),
@@ -4509,6 +4928,9 @@ TESTS = [
     ("Harmonic: pause after 2 full stops in a row", test_harmonic_pause_after_stops),
     ("Harmonic: only reliable pattern families become cards", test_harmonic_reliable_patterns),
     ("Harmonic alerts follow the higher-timeframe trend", test_harmonic_trend_filter),
+    ("Harmonic entry window: one ping when the entry is available again", test_harmonic_entry_window),
+    ("Harmonic updates arrive without feed or after a failed card", test_harmonic_delivery_without_feed_or_crash),
+    ("IBS Nasdaq: daily entry, filters, exits, own book", test_ibs_daily_strategy),
     ("Lifecycle: SL", test_lifecycle_sl),
     ("Lifecycle: TP1", test_lifecycle_tp1),
     ("Lifecycle: ambiguous candle → SL", test_lifecycle_ambiguous_candle),

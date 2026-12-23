@@ -194,6 +194,31 @@ class Env:
     # (8-14 trades per family), so this is a filter to validate forward, not a
     # guarantee. "all" or an empty string sends every pattern again.
     harmonic_patterns: str = os.environ.get("HARMONIC_PATTERNS", "Shark,Bat,5-0")
+    # 2.9.1: entry window ping. The card is sent with the market entry at
+    # confirmation; if price has already left the entry when the owner reads it, a
+    # limit order at the entry is never filled. While the trade is ACTIVE the bot
+    # watches for price to move HARMONIC_CHASE_PIPS away from the entry (either
+    # direction) and then touch the entry again within HARMONIC_ENTRY_WINDOW_HOURS of
+    # the card, and then sends ONE "entry open again" message per trade. 0 = off.
+    harmonic_chase_pips: float = _f("HARMONIC_CHASE_PIPS", 2.0)
+    harmonic_entry_window_hours: float = _f("HARMONIC_ENTRY_WINDOW_HOURS", 12.0)
+    # 2.9.0: IBS Nasdaq 100 (^NDX) - daily swing setup from the owner's screenshot
+    # (15:55 NY, IBS = (Close-Low)/(High-Low) < 0.10 -> BUY), completed with rules
+    # tested on 40 years of daily bars (backtest/ibs_results.md): stop 2xATR14,
+    # exit when IBS > 0.9 or after 10 sessions, only above SMA200. Separate book:
+    # its own table, /stats block and dashboard section, no ALSR slot spent.
+    enable_ibs: bool = os.environ.get("ENABLE_IBS", "true").lower() == "true"
+    ibs_symbol: str = os.environ.get("IBS_SYMBOL", "^NDX").strip().upper()
+    ibs_threshold: float = _f("IBS_THRESHOLD", 0.10)
+    ibs_exit_threshold: float = _f("IBS_EXIT_THRESHOLD", 0.90)
+    ibs_max_hold: int = _i("IBS_MAX_HOLD", 10)
+    ibs_stop_atr: float = _f("IBS_STOP_ATR", 2.0)
+    ibs_trend_filter: bool = os.environ.get("IBS_TREND_FILTER", "true").lower() == "true"
+    ibs_cost_pct: float = _f("IBS_COST_PCT", 0.05)
+    ibs_window_min: int = _i("IBS_WINDOW_MIN", 10)
+    # Prop guard: close an open IBS trade at Friday's 15:55 NY exit instead of
+    # carrying it over the weekend (firms that forbid weekend holds). false = hold.
+    ibs_close_friday: bool = os.environ.get("IBS_CLOSE_FRIDAY", "true").lower() == "true"
     risk: Risk = field(default_factory=Risk)
     data: DataCfg = field(default_factory=DataCfg)
 

@@ -160,12 +160,18 @@ def catch_up(store, stale_min: int | None = None) -> bool:
     limit = stale_min if stale_min is not None else interval_min() * 2
     try:
         last = store.state().get("last_ok_at")
-        if last:
-            parsed = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            if (datetime.now(timezone.utc) - parsed).total_seconds() / 60.0 < limit:
-                return False
+    except Exception:  # noqa: BLE001 - an unreadable state must not crash a wake-up
+        last = None
+    if not last:
+        # Never scanned yet: that is a fresh start, not a gap. The scheduler's first
+        # tick handles it (and tests calling the WSGI app must not start a live scan).
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - parsed).total_seconds() / 60.0 < limit:
+            return False
     except (TypeError, ValueError):
         pass  # an unreadable stamp is itself a reason to catch up
     global _CATCH_UP

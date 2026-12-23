@@ -292,6 +292,19 @@ def handle_command(store: Store, text: str) -> str:
                 )
         except Exception:  # noqa: BLE001
             pass
+        # The IBS Nasdaq 100 book, also completely separate from ALSR and from
+        # the harmonic cards. Its own failure must not stop the report.
+        try:
+            import ibs as _ibs
+
+            ibs_trades = store.list_ibs_trades(limit=500)
+            if ibs_trades:
+                text += "\n" + _ibs.format_summary(
+                    _ibs.summary(ibs_trades),
+                    [t for t in ibs_trades if t.get("status") in _ibs.OPEN_STATES],
+                )
+        except Exception:  # noqa: BLE001
+            pass
         return text
 
     if cmd == "/why":
