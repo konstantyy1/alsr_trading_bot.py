@@ -2153,9 +2153,11 @@ def test_daily_status_says_the_day_was_quiet() -> tuple[bool, str]:
     _daily.ENV = _daily_env(9)
     try:
         text = _daily.format_status(_daily.facts(store, now))
+        from config import SYMBOLS as _SYMBOLS
+        _limit = 3 * max(len(_SYMBOLS), 1)   # each scanned instrument has its own 3 a day
         checks = {
             "живий": "✅ Бот живий" in text,
-            "нуль сигналів": "Сигналів сьогодні: 0 із 3" in text,
+            "нуль сигналів": f"Сигналів сьогодні: 0 із {_limit}" in text,
             "немає угод": "Відкритих угод немає" in text,
             "черга": "черга 0" in text,
             "версія": f"Версія {api.VERSION}" in text,
@@ -4961,6 +4963,61 @@ def test_ibs_daily_strategy() -> tuple[bool, str]:
                         "вхід раз на день, IBS/SL/TIME/FRI-виходи, фільтри, блокування, /stats окремо")
 
 
+def test_multi_instrument_scaling() -> tuple[bool, str]:
+    """2.9.4: the five instruments are measured in their own pips and limits.
+
+    EUR/USD keeps its numbers (pip 0.0001, k 1). Gold is quoted in 0.1 steps, BTC,
+    ETH and the Nasdaq in whole points, and their limits are widened by k exactly as
+    symK does in indicators/ALSR_BOT.pine. The test pins the table and the two places
+    where the wrong pip used to hurt: the cost-widened stop and zone comparison.
+    """
+    from types import SimpleNamespace
+
+    from config import DataCfg, instrument, scaled_data_cfg
+    from notify import _f5, _pair, _pips_text
+    from scan import _same_zone
+    from signals import build_signal
+
+    table = {"EURUSD=X": (0.0001, 1.0), "GC=F": (0.1, 1.0), "BTC-USD": (1.0, 10.0),
+             "ETH-USD": (1.0, 10.0), "^NDX": (1.0, 4.0), "NQ=F": (1.0, 4.0)}
+    bad = {k: (instrument(k).pip, instrument(k).k) for k, v in table.items()
+           if (instrument(k).pip, instrument(k).k) != v}
+
+    base = DataCfg()
+    btc = scaled_data_cfg(base, "BTC-USD")
+    ndx = scaled_data_cfg(base, "^NDX")
+    fx = scaled_data_cfg(base, "EURUSD=X")
+    cfg_ok = (btc.min_risk_pips == 50 and btc.max_risk_pips == 350 and btc.max_spread_pips == 24
+              and ndx.max_risk_pips == 140 and fx == base)
+
+    names = {"EURUSD=X": "EUR/USD", "GC=F": "GOLD", "BTC-USD": "BTC/USD",
+             "ETH-USD": "ETH/USD", "^NDX": "NAS100"}
+    names_bad = {k: _pair(k) for k, v in names.items() if _pair(k) != v}
+    fmt_ok = (_f5(49324.26) == "49324.26" and _f5(3646.7) == "3646.70"
+              and _f5(1.0995) == "1.09950" and _pips_text(50000.0, 49900.0, 1.0) == "100.0")
+
+    now = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    cand = Candidate(side="BUY", setup="FVG_PULLBACK", entry_low=49990.0, entry_high=50010.0,
+                     trigger=50000.0, stop=49900.0, tp1=50200.0, tp2=50300.0, tp3=None,
+                     rr=2.0, risk_pips=100.0, reward_pips=200.0, expected_hold_min=60,
+                     max_hold_min=240, context={}, why=[], cancel_rules=[], invalidations=[],
+                     score=90, grade="A")
+    snap = SimpleNamespace(quote=None, symbol="BTC-USD")
+    news = news_risk([], now, 60, 15)
+    sig = build_signal(cand, snap, session_info(now), Risk(), now, "BTC-USD", news)
+    # cost 1.2 x k 10 x pip 1.0 = 12 points, half of it on each side of the stop.
+    # BUY fills at the upper edge of the zone (50010), stop 49894 -> 116 points.
+    stop_ok = abs(sig["stop"] - (49900.0 - 6.0)) < 1e-6 and abs(sig["risk_pips"] - 116.0) < 1e-6
+    # two adjacent BTC zones 3 points apart are the same zone in points, not in EUR pips.
+    zone_ok = _same_zone(50000.0, 50002.0, 50003.0, 50005.0, pip=1.0) and not _same_zone(
+        50000.0, 50002.0, 50003.0, 50005.0, pip=0.0001)
+
+    ok = not bad and cfg_ok and not names_bad and fmt_ok and stop_ok and zone_ok
+    note = (f"таблиця={not bad}, ліміти={cfg_ok}, назви={not names_bad}, формат={fmt_ok}, "
+            f"стоп BTC={sig['stop']} ({sig['risk_pips']} pips)={stop_ok}, зона={zone_ok}")
+    return ok, note
+
+
 TESTS = [
     ("DST offsets (London/NY)", test_dst_offsets),
     ("Europe/Warsaw display", test_warsaw_display),
@@ -5097,6 +5154,7 @@ TESTS = [
     ("Setup waits for the M5 close", test_setup_waits_for_the_m5_close),
     ("Breakout retest uses the pre-breakout edge", test_breakout_retest_uses_the_edge_before_the_breakout),
     ("Score is a share of all rule points", test_score_is_a_share_of_all_rule_points),
+    ("Multi-instrument scaling 2.9.4", test_multi_instrument_scaling),
 ]
 
 

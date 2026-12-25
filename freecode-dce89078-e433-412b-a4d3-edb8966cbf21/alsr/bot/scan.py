@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import notify
 from analysis import analyse, day_week_levels
-from config import ENV, PIP, SYMBOL, SYMBOLS, chat_id, telegram_ready
+from config import ENV, PIP, SYMBOL, SYMBOLS, chat_id, pip_for, scaled_data_cfg, telegram_ready
 
 # Smallest stop move worth a Telegram message. A fifth of the median trade risk
 # (~6.8 pips), so the number follows the market instead of being a fixed pip guess.
@@ -249,9 +249,10 @@ def _required_messages(sig: dict) -> list[tuple[str, str]]:
     if status == "ACTIVE" and sig.get("trail_stop") is not None:
         stop_now = float(sig["trail_stop"])
         original = float(sig["stop"])
-        if abs(stop_now - original) / PIP >= 0.05:
+        _pip = pip_for(sig.get("symbol"))
+        if abs(stop_now - original) / _pip >= 0.05:
             entry = entry_price_of(sig)
-            is_be = abs(stop_now - entry) / PIP < 0.05
+            is_be = abs(stop_now - entry) / _pip < 0.05
             kind = "BE" if is_be else "TRAIL"
             out.append((
                 TRAIL_KEY.format(sid=sid, stop=stop_now),
@@ -910,7 +911,7 @@ def _scan_symbol(store: Store, symbol: str, snap: Snapshot, session, risk, now: 
         signals_today=len(todays),
         daily_r=daily_r,
         risk=ENV.risk,
-        data_cfg=ENV.data,
+        data_cfg=scaled_data_cfg(ENV.data, symbol),
     )
     # Keep what was already reported this cycle - a delivered card, a drained queue -
     # instead of overwriting it with the decision's own notes.
@@ -933,7 +934,7 @@ def _scan_symbol(store: Store, symbol: str, snap: Snapshot, session, risk, now: 
             # off (106B -> A8E4 on 2026-11-25). Only this pair's history counts.
             recent = [s for s in store.list_signals(limit=60 * max(len(SYMBOLS), 1))
                       if _sig_symbol(s, symbol) == symbol]
-            dupe = _duplicate(decision.candidate, open_now, recent, now)
+            dupe = _duplicate(decision.candidate, open_now, recent, now, pip=pip_for(symbol))
             if dupe:
                 result.details.append(prefix + dupe)
             else:
@@ -1111,7 +1112,7 @@ def _scheduled_briefings(store: Store, snap: Snapshot, frames: dict, session, ri
 
 def _duplicate(candidate, open_signals: list[dict],
                recent_signals: list[dict] | None = None,
-               now: datetime | None = None) -> str | None:
+               now: datetime | None = None, pip: float = PIP) -> str | None:
     """Why this setup must not become a new signal, or None when it is fresh.
 
     Two separate checks, because they catch different mistakes:
@@ -1127,7 +1128,7 @@ def _duplicate(candidate, open_signals: list[dict],
     for s in open_signals:
         if s.get("side") != candidate.side:
             continue
-        if abs(float(s["trigger"]) - candidate.trigger) / PIP < 5:
+        if abs(float(s["trigger"]) - candidate.trigger) / pip < 5:
             return "схожий сценарій уже відкритий — повтор не надсилаємо"
 
     if not recent_signals or now is None:
@@ -1137,7 +1138,7 @@ def _duplicate(candidate, open_signals: list[dict],
             continue
         if str(s.get("status")) != "CANCELLED":
             continue
-        if abs(float(s["trigger"]) - candidate.trigger) / PIP >= DUPLICATE_COOLDOWN_PIPS:
+        if abs(float(s["trigger"]) - candidate.trigger) / pip >= DUPLICATE_COOLDOWN_PIPS:
             continue
         created = s.get("created_at")
         try:
@@ -1175,7 +1176,7 @@ def _duplicate(candidate, open_signals: list[dict],
             lo, hi = float(s["entry_low"]), float(s["entry_high"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not _same_zone(candidate.entry_low, candidate.entry_high, lo, hi):
+        if not _same_zone(candidate.entry_low, candidate.entry_high, lo, hi, pip):
             continue
         if r_result < 0:
             return (f"той самий сетап {s.get('setup')} {s.get('side')} уже закрито "
@@ -1188,7 +1189,7 @@ def _duplicate(candidate, open_signals: list[dict],
     return None
 
 
-def _same_zone(alo: float, ahi: float, blo: float, bhi: float) -> bool:
+def _same_zone(alo: float, ahi: float, blo: float, bhi: float, pip: float = PIP) -> bool:
     """Чи це та сама зона входу: перекриття хоча б половини меншої або центри близько."""
     try:
         alo, ahi, blo, bhi = float(alo), float(ahi), float(blo), float(bhi)
@@ -1198,7 +1199,7 @@ def _same_zone(alo: float, ahi: float, blo: float, bhi: float) -> bool:
     overlap = min(ahi, bhi) - max(alo, blo)
     if width > 0 and overlap / width >= SAME_ZONE_OVERLAP:
         return True
-    return abs((alo + ahi) / 2 - (blo + bhi) / 2) / PIP <= SAME_ZONE_PIPS
+    return abs((alo + ahi) / 2 - (blo + bhi) / 2) / pip <= SAME_ZONE_PIPS
 
 
 def _advance_open(sig: dict, state_now: dict, store: Store, now: datetime,
@@ -1267,7 +1268,7 @@ def _advance_open(sig: dict, state_now: dict, store: Store, now: datetime,
     # there is, so this happened constantly.
     if "trail_stop" not in patch:
         return
-    step_pips = abs(patch["trail_stop"] - float(old_stop)) / PIP
+    step_pips = abs(patch["trail_stop"] - float(old_stop)) / pip_for(sig.get("symbol"))
     # Break-even is the exception to the distance filter: the owner must move the
     # stop even if the step looks small, because the trade stops losing money there.
     kind = state_now["kind"]

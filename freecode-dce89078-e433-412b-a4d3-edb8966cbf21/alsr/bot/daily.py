@@ -250,8 +250,10 @@ def format_status(f: dict) -> str:
     today = f["today"]
     # Each scanned pair keeps its own daily allowance, so the day's total is the
     # per-pair limit times the number of pairs.
-    limit = max(int(ENV.risk.max_signals_per_day or 3), 1) * max(len(SYMBOLS), 1)
-    lines.append(f"Сигналів сьогодні: {today['issued']} із {limit}"
+    per_pair = max(int(ENV.risk.max_signals_per_day or 3), 1)
+    limit = per_pair * max(len(SYMBOLS), 1)
+    per_note = f" (по {per_pair} на інструмент)" if len(SYMBOLS) > 1 else ""
+    lines.append(f"Сигналів сьогодні: {today['issued']} із {limit}{per_note}"
                  + (f" (без входу {today['cancelled']})" if today["cancelled"] else ""))
 
     for sig in f["active"]:

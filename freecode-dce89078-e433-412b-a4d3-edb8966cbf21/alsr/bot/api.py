@@ -9,13 +9,13 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from analysis import analyse, day_week_levels
-from config import ENV, PIP, chat_id, telegram_ready
+from config import ENV, PIP, SYMBOL, chat_id, pip_for, telegram_ready
 from datafeed import build_snapshot
 from lifecycle import OPEN_STATUSES, positions_summary
 from markettime import news_risk, session_info, utcnow, warsaw_str
 from store import Store
 
-VERSION = "2.9.3"
+VERSION = "2.9.4"
 _started_at = datetime.now(timezone.utc)
 
 # A snapshot costs 4-5 upstream requests, so cache it briefly for the dashboard.
@@ -181,6 +181,8 @@ def chart_payload(store: Store, tf: str = "M15", bars: int = 180) -> dict:
     if tf not in ("M5", "M15", "H1", "H4"):
         tf = "M15"
     snap, frames = _snapshot()
+    _sym = getattr(snap, "symbol", SYMBOL)
+    _pip = pip_for(_sym)
     frame = frames.get(tf) or frames["M15"]
     candles = snap.candles.get(tf, [])[-max(40, min(int(bars), 400)):]
     quote = snap.quote
@@ -189,7 +191,9 @@ def chart_payload(store: Store, tf: str = "M15", bars: int = 180) -> dict:
         return {"t": int(c.t), "o": round(c.o, 5), "h": round(c.h, 5),
                 "l": round(c.l, 5), "c": round(c.c, 5), "complete": bool(c.complete)}
 
-    signals = store.list_signals(limit=30)
+    # Only this chart's own instrument: BTC marks on a EUR/USD chart would sit at 49000.
+    signals = [s for s in store.list_signals(limit=60)
+               if str(s.get("symbol") or SYMBOL).upper() == str(_sym).upper()]
     marks = []
     for s in signals:
         created = s.get("created_at")
@@ -212,6 +216,7 @@ def chart_payload(store: Store, tf: str = "M15", bars: int = 180) -> dict:
 
     return {
         "tf": tf,
+        "symbol": _sym,
         "at": utcnow().isoformat(),
         "candles": [candle(c) for c in candles],
         "levels": [
@@ -235,7 +240,7 @@ def chart_payload(store: Store, tf: str = "M15", bars: int = 180) -> dict:
             "choch": _break_text(frame.choch),
             "range_high": frame.range_high,
             "range_low": frame.range_low,
-            "atr_pips": round(frame.atr / PIP, 1),
+            "atr_pips": round(frame.atr / _pip, 1),
             "rsi": round(frame.rsi14, 0),
             "notes": list(frame.notes[:8]),
         },
@@ -256,9 +261,12 @@ def market_payload(store: Store) -> dict:
     risk = news_risk(events, now, ENV.data.news_blackout_before_min, ENV.data.news_blackout_after_min)
     levels = day_week_levels(snap.candles.get("H1", []), int(now.timestamp()))
     quote = snap.quote
+    _sym = getattr(snap, "symbol", SYMBOL)
+    _pip = pip_for(_sym)
 
     return {
         "at": now.isoformat(),
+        "symbol": _sym,
         "status": snap.quality.status,
         "notes": snap.quality.notes[:8],
         "quote": None if quote is None else {
@@ -279,7 +287,7 @@ def market_payload(store: Store) -> dict:
         "frames": {
             tf: {
                 "structure": frames[tf].structure,
-                "atr_pips": round(frames[tf].atr / PIP, 1),
+                "atr_pips": round(frames[tf].atr / _pip, 1),
                 "rsi": round(frames[tf].rsi14, 0),
                 "bos": frames[tf].bos["dir"] if frames[tf].bos else None,
                 "choch": frames[tf].choch["dir"] if frames[tf].choch else None,

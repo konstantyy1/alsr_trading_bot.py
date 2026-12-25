@@ -28,7 +28,7 @@ from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 
 from datafeed import Candle
-from config import PIP
+from config import PIP, pip_of
 
 
 def _flag(name: str, default: bool) -> bool:
@@ -216,7 +216,7 @@ def _atr_series(candles: list[Candle], period: int = ATR_PERIOD) -> list[float]:
     return out
 
 
-def _stop_hit(c: Candle, stop: float, is_buy: bool) -> bool:
+def _stop_hit(c: Candle, stop: float, is_buy: bool, pip: float = PIP) -> bool:
     """Did this CLOSED bar confirm that the stop was really reached?
 
     With SL_CONFIRM_CLOSE on: a close at/beyond the stop counts, and so does a wick
@@ -230,7 +230,7 @@ def _stop_hit(c: Candle, stop: float, is_buy: bool) -> bool:
     close_beyond = (c.c <= stop) if is_buy else (c.c >= stop)
     if close_beyond:
         return True
-    buf = SL_WICK_BUFFER_PIPS * PIP
+    buf = SL_WICK_BUFFER_PIPS * pip
     if buf <= 0:
         return False
     return (extreme <= stop - buf) if is_buy else (extreme >= stop + buf)
@@ -277,6 +277,8 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
     result is a pure function of the signal and the bars.
     """
     is_buy = signal["side"] == "BUY"
+    # 2.9.4: pip distances of this trade use its own symbol's pip.
+    pip = pip_of(signal)
     entry = entry_price_of(signal)
     original_stop = float(signal["stop"])
     risk = abs(entry - original_stop)
@@ -433,7 +435,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
         # the exit price is the stop when the bar reached it. Losses are booked where
         # they were capped, not where the candle happened to end.
         if datetime.fromtimestamp(c.t + 300, tz=timezone.utc) - created_dt > timedelta(minutes=max_hold):
-            stop_reached = _stop_hit(c, stop, is_buy)
+            stop_reached = _stop_hit(c, stop, is_buy, pip)
             if stop_reached:
                 kind = _exit_kind(stop, entry, original_stop)
                 note = (f"Максимальний час утримання {max_hold} хв вичерпано, "
@@ -471,7 +473,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
 
         # Stop is judged before anything else on the bar, so a spike that runs to
         # +2R and collapses back is still an ordinary loss at the stop it opened with.
-        hit_stop = _stop_hit(c, stop, is_buy)
+        hit_stop = _stop_hit(c, stop, is_buy, pip)
         if hit_stop:
             kind = _exit_kind(stop, entry, original_stop)
             if kind == "SL":
@@ -546,7 +548,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
             if swing is not None:
                 # Keep the stop at least STRUCTURE_MIN_PIPS away from the close. A
                 # swing sitting right under price would otherwise be noise-tight.
-                pad = STRUCTURE_MIN_PIPS * PIP
+                pad = STRUCTURE_MIN_PIPS * pip
                 wanted = (swing - pad) if is_buy else (swing + pad)
                 # And never closer to the peak than STRUCTURE_MIN_R. Without this the
                 # trail collapses onto every small M5 turn and the move never develops.
@@ -567,7 +569,7 @@ def evaluate_signal(signal: dict, m5: list[Candle], now: datetime | None = None,
         if (not STRUCTURE_TRAIL) and FIXED_TP_R <= 0 and trail_start_r is not None \
                 and trail_atr and best_r >= float(trail_start_r):
             i = index.get(id(c), 0)
-            dist = max(float(trail_atr) * atr[i], min_trail_pips * 0.0001)
+            dist = max(float(trail_atr) * atr[i], min_trail_pips * pip)
             candidate_r = best_r - dist / risk
             if candidate_r > to_r(stop):
                 trail_price = entry + direction * candidate_r * risk
@@ -657,7 +659,7 @@ def net_r(signal: dict, exit_price: float) -> float:
     if gross <= 0:
         return gross
     entry = entry_price_of(signal)
-    risk_pips = abs(entry - float(signal["stop"])) / PIP
+    risk_pips = abs(entry - float(signal["stop"])) / pip_of(signal)
     try:
         spread_pips = float(signal.get("spread_at_creation") or 0.0)
     except (TypeError, ValueError):

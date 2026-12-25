@@ -15,6 +15,7 @@ import urllib.request
 import json as _json
 
 from markettime import WAW, warsaw_clock, warsaw_str
+from config import SYMBOL, pip_for, pip_of
 
 API = "https://api.telegram.org"
 MAX_LEN = 3900
@@ -25,10 +26,23 @@ def _esc(text) -> str:
 
 
 def _f5(v) -> str:
+    """Price with as many decimals as its magnitude needs (2.9.4).
+
+    EUR/USD 1.09373 keeps its 5 decimals; gold 3646.70, BTC 49324.26 and Nasdaq
+    28003.51 are whole-point markets, and five decimals there were noise.
+    """
     try:
-        return f"{float(v):.5f}"
+        x = float(v)
     except (TypeError, ValueError):
         return "—"
+    ax = abs(x)
+    if ax >= 100:
+        return f"{x:.2f}"
+    if ax >= 10:
+        return f"{x:.3f}"
+    if ax >= 1:
+        return f"{x:.5f}"
+    return f"{x:.6f}"
 
 
 def _g(v, default: str = "—") -> str:
@@ -230,9 +244,19 @@ def format_hello(env_ok: bool, chat_id: str, backend: str, interval_min: int) ->
     ])
 
 
+_PAIR_NAMES = {
+    "GC=F": "GOLD", "GC=FUT": "GOLD", "XAUUSD=X": "XAU/USD", "XAUUSD": "GOLD",
+    "BTC-USD": "BTC/USD", "BTCUSD=X": "BTC/USD", "BTCUSD": "BTC/USD",
+    "ETH-USD": "ETH/USD", "ETHUSD=X": "ETH/USD", "ETHUSD": "ETH/USD",
+    "^NDX": "NAS100", "NQ=F": "NAS100", "NDX": "NAS100", "US100": "NAS100",
+}
+
+
 def _pair(symbol: str) -> str:
     """Render a vendor ticker as a human pair: EURUSD=X -> EUR/USD."""
     s = str(symbol or "").strip().upper()
+    if s in _PAIR_NAMES:
+        return _PAIR_NAMES[s]
     for suffix in ("=X", "=F", ":CUR"):
         if s.endswith(suffix):
             s = s[: -len(suffix)]
@@ -242,10 +266,10 @@ def _pair(symbol: str) -> str:
     return s
 
 
-def _pips_text(a, b) -> str:
+def _pips_text(a, b, pip: float = 0.0001) -> str:
     """Distance between two prices in pips, always with a sign-free magnitude."""
     try:
-        return f"{abs(float(a) - float(b)) / 0.0001:.1f}"
+        return f"{abs(float(a) - float(b)) / pip:.1f}"
     except (TypeError, ValueError):
         return "—"
 
@@ -329,7 +353,7 @@ def _entry_wait_lines(sig: dict) -> list[str]:
     if low <= started <= high:
         out.append(f"<i>Ціна в зоні — вхід можна відкривати зараз.{expiry}</i>")
     else:
-        away = abs(started - (high if started > high else low)) / 0.0001
+        away = abs(started - (high if started > high else low)) / pip_of(sig)
         where = "вище" if started > high else "нижче"
         edge = high if started > high else low
         out.append(f"<i>⚠️ Лімітна заявка, не «купити зараз»: ціна {_f5(started)}, "
@@ -439,6 +463,7 @@ def format_signal(sig: dict) -> str:
 
     lines = [
         f"<b>{_esc(_pair(sig['symbol']))} · {arrow}</b>",
+        "<i>🔔 Сигнал за стратегією ALSR · M5</i>",
         f"Сетап: <b>{_esc(setup)}</b>",
         f"Рейтинг <b>{sig['grade']}</b> · score {sig['score']}/100 · "
         f"{warsaw_clock(_dt(sig['created_at']))} за Варшавою",
@@ -476,7 +501,7 @@ def fill_note(sig: dict) -> str:
     is_buy = side == "BUY"
     entry = _fill_of(sig)
     stop = float(sig["stop"])
-    risk_pips = abs(entry - stop) / 0.0001
+    risk_pips = abs(entry - stop) / pip_of(sig)
     be_r = float(sig.get("break_even_at_r") or 0)
     be_level = entry + (1 if is_buy else -1) * be_r * abs(entry - stop) if be_r > 0 else None
     trail_r = sig.get("trail_start_r")
@@ -738,7 +763,7 @@ def format_update(sig: dict, note: str, label: str | None = None) -> str:
         # Where the stop is now, and how far it moved. Plain text, not markup: these
         # lines are escaped as a whole, so an inner tag would arrive as "&lt;b&gt;".
         if sig.get("stop") is not None:
-            move = abs(float(stop_now) - float(sig["stop"])) / 0.0001
+            move = abs(float(stop_now) - float(sig["stop"])) / pip_of(sig)
             if move >= 0.05:
                 plan.append(f"Стоп зараз: {_f5(stop_now)} "
                             f"({move:.1f} pips від початкового {_f5(sig['stop'])}).")
@@ -811,8 +836,9 @@ def format_now(snap, frames, session, news) -> str:
         return f"{tf} <b>{f.structure}</b>"
 
     kill = f" · {session.killzone_label}" if getattr(session, "in_killzone", False) else ""
+    _sym = getattr(snap, "symbol", SYMBOL)
     lines = [
-        "<b>EUR/USD — стан ринку</b>",
+        f"<b>{_esc(_pair(_sym))} — стан ринку</b>",
         f"{warsaw_str()} за Варшавою",
         f"Сесія: <b>{session.active}</b>{kill} · {session.quality}",
         "",
@@ -822,7 +848,7 @@ def format_now(snap, frames, session, news) -> str:
         "<b>Структура</b>",
         f"{struct('H4')} · {struct('H1')}",
         f"{struct('M15')} · {struct('M5')}",
-        f"ATR M15 {frames['M15'].atr / 0.0001:.1f} pips · RSI H1 {frames['H1'].rsi14:.0f}",
+        f"ATR M15 {frames['M15'].atr / pip_for(_sym):.1f} pips · RSI H1 {frames['H1'].rsi14:.0f}",
         "",
         _news_badge(news.level + ": " + news.reason),
         f"<i>{_esc(q.provider) if q else '—'}</i>",
@@ -870,15 +896,16 @@ def format_brief(snap, frames, session, news, events, label: str, levels=None,
 
     high = upcoming("high", 4)
     medium = upcoming("medium", 3)
+    _bsym = getattr(snap, "symbol", SYMBOL)
 
     lines = [
         f"<b>{label}</b>",
         f"{warsaw_str(now)} · Europe/Warsaw",
         "",
-        f"EUR/USD <b>{_f5(q.mid)}</b> · {snap.quality.status}" if q else "<b>DATA UNAVAILABLE</b>",
+        f"{_esc(_pair(_bsym))} <b>{_f5(q.mid)}</b> · {snap.quality.status}" if q else "<b>DATA UNAVAILABLE</b>",
         f"H4 {frames['H4'].structure} / H1 {frames['H1'].structure} / "
         f"M15 {frames['M15'].structure} / M5 {frames['M5'].structure}",
-        f"RSI M15 {getattr(frames['M15'], 'rsi14', 0):.0f} · ATR M15 {getattr(frames['M15'], 'atr', 0) / 0.0001:.1f} pips",
+        f"RSI M15 {getattr(frames['M15'], 'rsi14', 0):.0f} · ATR M15 {getattr(frames['M15'], 'atr', 0) / pip_for(_bsym):.1f} pips",
         f"Сесія: {session.active} ({session.quality})"
         + (" · killzone" if getattr(session, "in_killzone", False) else ""),
         f"Новинний ризик: {news.level}",
@@ -1076,13 +1103,14 @@ def format_hourly(snap, frames, session, news, events, *, open_signals: list[dic
 
     struct = (f"H4 {frames['H4'].structure} · H1 {frames['H1'].structure} · "
               f"M15 {frames['M15'].structure} · M5 {frames['M5'].structure}")
-    atr = getattr(frames["M15"], "atr", 0) / 0.0001
+    _hsym = getattr(snap, "symbol", SYMBOL)
+    atr = getattr(frames["M15"], "atr", 0) / pip_for(_hsym)
     rsi = getattr(frames["M15"], "rsi14", 50.0)
 
     kill = f" · {session.killzone_label}" if getattr(session, "in_killzone", False) else ""
     lines = [
         f"🕐 <b>Годинний звіт · {local:%H:%M}</b>",
-        f"EUR/USD · сесія <b>{session.active}</b> ({session.quality}){kill}",
+        f"{_esc(_pair(_hsym))} · сесія <b>{session.active}</b> ({session.quality}){kill}",
         "",
         price_line,
         quality,

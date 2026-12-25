@@ -373,8 +373,17 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
     happening. They were the same field before, so a dead cron looked healthy.
     """
     store = store or _STORE
-    state = store.state()
     now = now or datetime.now(timezone.utc)
+    # 2.9.4: on 2026-12-24/25 this endpoint answered a blank gunicorn 500 for two days
+    # while the process itself was up (/ping said ok). The cause was store.state()
+    # raising because the hosted Postgres was gone - and nothing in the response said
+    # so. Now an unreadable store is a named state, not an empty error page.
+    db_error = None
+    try:
+        state = store.state()
+    except Exception as exc:  # noqa: BLE001 - health must answer even with a broken store
+        db_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        state = {}
     age = _scan_age_minutes(state, now)
     interval = max(int(ENV.poll_interval_min or 5), 1)
     # Three intervals is the honest threshold, but a free instance legitimately loses
@@ -384,7 +393,23 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
     # meaningful without crying wolf on every deploy.
     stale_after = max(interval * 3, 10)
 
-    if age is None:
+    if db_error:
+        status = "db_error"
+        if "Network is unreachable" in db_error:
+            # 2026-12-25: the live service could not reach its Postgres because the
+            # host resolved to an IPv6-only address that Render has no route to.
+            # On Neon/Supabase the fix is the "pooled" connection string (it has IPv4).
+            hint = ("Процес живий, але база недоступна: адреса бази — лише IPv6, а Render "
+                    "до неї не дістає (Network is unreachable). Візьми в панелі бази "
+                    "рядок «Pooled connection» / IPv4 (у Neon це хост із «-pooler») і "
+                    "встав його в DATABASE_URL у Render → Environment. Або прибери "
+                    "DATABASE_URL зовсім — тоді бот працює на тимчасовій SQLite.")
+        else:
+            hint = ("Процес живий, але база даних недоступна: скан, журнал і Telegram-черга "
+                    "не можуть працювати. Перевір у Render змінну DATABASE_URL і чи живий "
+                    "сам Postgres (безкоштовна база Render видаляється через 30 днів). "
+                    "Точний текст помилки — у полі db_error і в Logs сервісу.")
+    elif age is None:
         status = "never"
         hint = ("Жодного скану ще не було. Перевір cron-job.org: завдання має викликати "
                 "GET /ping — це будить сервіс, і скан запускається сам. POST /api/scan "
@@ -399,10 +424,23 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
         status = "ok"
         hint = ""
 
-    try:
-        pending_messages = store.outbox_count()
-    except Exception:  # noqa: BLE001 - health must answer even with a broken store
+    if db_error:
+        # Do not touch the store again: with a slow timeout every extra call would
+        # add another wait, and Render's health check reads this answer.
         pending_messages = None
+        boots = {"last_boot_at": _PROCESS["boot_at"] or None, "boots_24h": None, "boots_total": None}
+        today = {"signals": None, "trades": None, "cancelled": None,
+                 "open": None, "waiting": None, "problems": []}
+        daily_status = {"enabled": bool(ENV.enable_daily_status),
+                        "hour_warsaw": int(ENV.daily_status_hour), "last_sent_at": None}
+    else:
+        try:
+            pending_messages = store.outbox_count()
+        except Exception:  # noqa: BLE001 - health must answer even with a broken store
+            pending_messages = None
+        boots = _boots_summary(store, now)
+        today = _today_block(store, now)
+        daily_status = _daily_status_block(store)
 
     return {
         "alive": True,
@@ -411,11 +449,12 @@ def _health_report(store=None, now: datetime | None = None) -> dict:
         "stale_after_min": stale_after,
         "last_ok_at": state.get("last_ok_at"),
         "last_error": state.get("last_error"),
+        "db_error": db_error,
         "pending_messages": pending_messages,
         "scheduler": scheduler.status(),
-        "boots": _boots_summary(store, now),
-        "today": _today_block(store, now),
-        "daily_status": _daily_status_block(store),
+        "boots": boots,
+        "today": today,
+        "daily_status": daily_status,
         "hint": hint,
     }
 

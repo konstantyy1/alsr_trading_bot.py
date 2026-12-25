@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import notify
 from analysis import analyse, day_week_levels
-from config import ENV, PIP, SYMBOLS, chat_id, telegram_ready
+from config import ENV, PIP, SYMBOL, SYMBOLS, chat_id, pip_for, telegram_ready
 from datafeed import build_snapshot
 from lifecycle import entry_price_of, positions_summary
 from markettime import day_bounds, news_risk, session_info, utcnow, warsaw_str
@@ -186,14 +186,15 @@ def handle_command(store: Store, text: str) -> str:
                 return ""
 
             trend = "висхідний" if f["H4"].structure == "bull" else "низхідний" if f["H4"].structure == "bear" else "боковий"
+            _sym = getattr(snap, "symbol", SYMBOL)
             return "\n".join([
-                f"<b>Напрямок EUR/USD: {trend}</b>",
+                f"<b>Напрямок {notify._pair(_sym)}: {trend}</b>",
                 "",
                 f"H4: <b>{f['H4'].structure}</b>{note('H4')}",
                 f"H1: <b>{f['H1'].structure}</b>{note('H1')}",
                 f"M15: {f['M15'].structure} · M5: {f['M5'].structure}",
                 "",
-                f"ATR M15 {f['M15'].atr / PIP:.1f} pips · RSI H1 {f['H1'].rsi14:.0f}",
+                f"ATR M15 {f['M15'].atr / pip_for(_sym):.1f} pips · RSI H1 {f['H1'].rsi14:.0f}",
                 f"{warsaw_str(now)} за Варшавою",
                 "<i>Напрямок — це контекст, не сигнал на вхід.</i>",
             ])

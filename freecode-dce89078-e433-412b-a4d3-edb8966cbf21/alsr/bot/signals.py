@@ -9,7 +9,7 @@ import random
 from dataclasses import dataclass, field
 
 from analysis import Frame, Zone, liquidity_targets
-from config import PIP, Risk
+from config import PIP, Risk, instrument
 from datafeed import Snapshot
 from markettime import NewsRisk, SessionInfo, day_bounds, warsaw_str
 
@@ -23,8 +23,9 @@ SETUP_NAMES = {
 EXECUTABLE_SETUPS = tuple(SETUP_NAMES)
 
 
-def pips(a: float, b: float) -> float:
-    return abs(a - b) / PIP
+def pips(a: float, b: float, pip: float = PIP) -> float:
+    """Distance in the instrument's own pips (2.9.4: pip is per symbol)."""
+    return abs(a - b) / pip
 
 
 @dataclass
@@ -117,7 +118,7 @@ def _m15_break(m15: list, lookback: int = 40, scan: int = 8) -> dict | None:
     return None
 
 
-def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], min_risk_pips: float = 5.0, max_risk_pips: float = 35.0) -> list[Candidate]:
+def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], min_risk_pips: float = 5.0, max_risk_pips: float = 35.0, pip: float = PIP) -> list[Candidate]:
     q = snap.quote
     # A setup may only be confirmed by candles that have CLOSED. The snapshot also
     # carries the bar that is still forming; reading its close as if it were final
@@ -133,8 +134,10 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     # Geometry comes from the close of the signal bar, exactly as in the backtest.
     # The live mid is used only by evaluate() to refuse a chase.
     price = m5[-1].c
-    atr5 = f5.atr or 0.0004
-    atr15 = f15.atr or 0.0006
+    # 2.9.4: every distance below is measured in this symbol's pips.
+    _pp = lambda a, b: pips(a, b, pip)  # noqa: E731
+    atr5 = f5.atr or 4 * pip
+    atr15 = f15.atr or 6 * pip
     liq_above, liq_below = liquidity_targets(f15, price)
 
     day_high = next((z.high for z in levels if z.kind == "DAY_HIGH"), None)
@@ -174,14 +177,14 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             if atr5 * 0.5 < risk < atr15 * 2.2:
                 tp1 = liq_above[0] if liq_above else price + risk * 2
                 tp2 = liq_above[1] if len(liq_above) > 1 else price + risk * 3
-                if pips(tp1, price) / max(pips(price, stop), 0.1) >= 1.2:
+                if _pp(tp1, price) / max(_pp(price, stop), 0.1) >= 1.2:
                     cancel, invalid = _common_rules("BUY", stop)
                     out.append(Candidate(
                         side="BUY", setup="LIQUIDITY_SWEEP_MSS",
                         entry_low=round(price - atr5 * 0.2, 5), entry_high=round(price + atr5 * 0.1, 5),
                         trigger=price, stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp2 + risk, 5),
-                        rr=round(pips(tp1, price) / pips(price, stop), 2),
-                        risk_pips=round(pips(price, stop), 1), reward_pips=round(pips(tp1, price), 1),
+                        rr=round(_pp(tp1, price) / _pp(price, stop), 2),
+                        risk_pips=round(_pp(price, stop), 1), reward_pips=round(_pp(tp1, price), 1),
                         expected_hold_min=45, max_hold_min=240,
                         context=_base_context(frames, f"sweep {_fmt(swing_low)} → reclaim, close {_fmt(last.c)}", levels_text, liq_text),
                         why=["M5 зняв ліквідність під локальним мінімумом і повернувся вище діапазону свічки зняття.",
@@ -198,14 +201,14 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             if atr5 * 0.5 < risk < atr15 * 2.2:
                 tp1 = liq_below[0] if liq_below else price - risk * 2
                 tp2 = liq_below[1] if len(liq_below) > 1 else price - risk * 3
-                if pips(tp1, price) / max(pips(stop, price), 0.1) >= 1.2:
+                if _pp(tp1, price) / max(_pp(stop, price), 0.1) >= 1.2:
                     cancel, invalid = _common_rules("SELL", stop)
                     out.append(Candidate(
                         side="SELL", setup="LIQUIDITY_SWEEP_MSS",
                         entry_low=round(price - atr5 * 0.1, 5), entry_high=round(price + atr5 * 0.2, 5),
                         trigger=price, stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp2 - risk, 5),
-                        rr=round(pips(tp1, price) / pips(stop, price), 2),
-                        risk_pips=round(pips(stop, price), 1), reward_pips=round(pips(tp1, price), 1),
+                        rr=round(_pp(tp1, price) / _pp(stop, price), 2),
+                        risk_pips=round(_pp(stop, price), 1), reward_pips=round(_pp(tp1, price), 1),
                         expected_hold_min=45, max_hold_min=240,
                         context=_base_context(frames, f"sweep {_fmt(swing_high)} → rejection, close {_fmt(last.c)}", levels_text, liq_text),
                         why=["M5 зняв ліквідність над локальним максимумом і закрився назад під рівнем.",
@@ -243,7 +246,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     # window; below 0.5 pip the trades are identical, so 0.5 is the actual bound.
     if brk and brk["width"] > atr15 * 2.0:
         lvl = brk["level"]
-        tol = 0.5 * 0.0001
+        tol = 0.5 * pip
         # Closed M5 bars that finished at or after the breakout bar closed. The
         # breakout bar itself is never counted as its own retest.
         after = [c for c in m5 if c.t + 300 >= brk["break_t"]][-3:]
@@ -262,7 +265,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             side="BUY", setup="BREAKOUT_RETEST",
             entry_low=round(up_level, 5), entry_high=round(up_level + atr5 * 0.3, 5), trigger=up_level,
             stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
-            rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
+            rr=2.0, risk_pips=round(risk / pip, 1), reward_pips=round(risk * 2 / pip, 1),
             expected_hold_min=60, max_hold_min=240,
             context=_base_context(frames, f"пробій {_fmt(up_level)}" + (" + ретест" if retest_up else ""), levels_text, liq_text),
             why=[f"Ціна пробила верхню межу діапазону M15 ({_fmt(up_level)}).",
@@ -281,7 +284,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             side="SELL", setup="BREAKOUT_RETEST",
             entry_low=round(down_level - atr5 * 0.3, 5), entry_high=round(down_level, 5), trigger=down_level,
             stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
-            rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
+            rr=2.0, risk_pips=round(risk / pip, 1), reward_pips=round(risk * 2 / pip, 1),
             expected_hold_min=60, max_hold_min=240,
             context=_base_context(frames, f"пробій {_fmt(down_level)}" + (" + ретест" if retest_down else ""), levels_text, liq_text),
             why=[f"Ціна пробила нижню межу діапазону M15 ({_fmt(down_level)}).",
@@ -310,7 +313,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                     entry_low=round(price - atr5 * 0.2 if up else price - atr5 * 0.1, 5),
                     entry_high=round(price + atr5 * 0.1 if up else price + atr5 * 0.2, 5),
                     trigger=price, stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
-                    rr=1.8, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 1.8 / PIP, 1),
+                    rr=1.8, risk_pips=round(risk / pip, 1), reward_pips=round(risk * 1.8 / pip, 1),
                     expected_hold_min=90, max_hold_min=240,
                     context=_base_context(frames, f"displacement {disp['dir']} ×{disp['strength']}, pullback завершено", levels_text, liq_text),
                     why=[f"M15 показав displacement {disp['dir']} силою {disp['strength']}×ATR.",
@@ -341,7 +344,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
             side="BUY" if up else "SELL", setup="FVG_PULLBACK",
             entry_low=round(fvg.low, 5), entry_high=round(fvg.high, 5), trigger=price,
             stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(tp2, 5), tp3=round(tp3, 5),
-            rr=2.0, risk_pips=round(risk / PIP, 1), reward_pips=round(risk * 2 / PIP, 1),
+            rr=2.0, risk_pips=round(risk / pip, 1), reward_pips=round(risk * 2 / pip, 1),
             expected_hold_min=60, max_hold_min=210,
             context=_base_context(frames, f"FVG {fvg.direction} {_fmt(fvg.low)}–{_fmt(fvg.high)}", levels_text, liq_text),
             why=[f"Незаповнений FVG {fvg.direction} на M15 ({_fmt(fvg.low)}–{_fmt(fvg.high)}).",
@@ -357,7 +360,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
         risk = stop - price
         if risk > atr5 * 0.4:
             tp1 = price - max(risk * 1.8, day_range * 0.35)
-            if pips(tp1, price) / risk >= 1.4:
+            if _pp(tp1, price) / risk >= 1.4:
                 cancel, invalid = _common_rules("SELL", stop)
                 out.append(Candidate(
                     side="SELL", setup="REVERSAL_DAY_LEVEL",
@@ -365,7 +368,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                     stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price - max(risk * 2.6, day_range * 0.5), 5),
                     tp3=round(price - max(risk * 3.5, day_range * 0.75), 5),
                     rr=round(max(risk * 1.8, day_range * 0.35) / risk, 2),
-                    risk_pips=round(risk / PIP, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / PIP, 1),
+                    risk_pips=round(risk / pip, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / pip, 1),
                     expected_hold_min=75, max_hold_min=240,
                     context=_base_context(frames, f"реакція від PDH {_fmt(day_high)}", levels_text, liq_text),
                     why=[f"Ціна підійшла до Previous Day High ({_fmt(day_high)}).",
@@ -378,7 +381,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
         risk = price - stop
         if risk > atr5 * 0.4:
             tp1 = price + max(risk * 1.8, day_range * 0.35)
-            if pips(tp1, price) / risk >= 1.4:
+            if _pp(tp1, price) / risk >= 1.4:
                 cancel, invalid = _common_rules("BUY", stop)
                 out.append(Candidate(
                     side="BUY", setup="REVERSAL_DAY_LEVEL",
@@ -386,7 +389,7 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
                     stop=round(stop, 5), tp1=round(tp1, 5), tp2=round(price + max(risk * 2.6, day_range * 0.5), 5),
                     tp3=round(price + max(risk * 3.5, day_range * 0.75), 5),
                     rr=round(max(risk * 1.8, day_range * 0.35) / risk, 2),
-                    risk_pips=round(risk / PIP, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / PIP, 1),
+                    risk_pips=round(risk / pip, 1), reward_pips=round(max(risk * 1.8, day_range * 0.35) / pip, 1),
                     expected_hold_min=75, max_hold_min=240,
                     context=_base_context(frames, f"реакція від PDL {_fmt(day_low)}", levels_text, liq_text),
                     why=[f"Ціна підійшла до Previous Day Low ({_fmt(day_low)}).",
@@ -404,12 +407,12 @@ def detect_setups(snap: Snapshot, frames: dict[str, Frame], levels: list[Zone], 
     # they were 1:2 — this check removes that whole class.
     kept: list[Candidate] = []
     for c in out:
-        if _targets_are_far_enough(c, min_risk_pips, max_risk_pips):
+        if _targets_are_far_enough(c, min_risk_pips, max_risk_pips, pip):
             kept.append(c)
     return kept
 
 
-def _targets_are_far_enough(c: Candidate, min_risk_pips: float, max_risk_pips: float) -> bool:
+def _targets_are_far_enough(c: Candidate, min_risk_pips: float, max_risk_pips: float, pip: float = PIP) -> bool:
     """Is there real room between the fill, the stop and the first target?
 
     A limit entry fills at one edge of the zone, while the targets were computed from
@@ -418,8 +421,8 @@ def _targets_are_far_enough(c: Candidate, min_risk_pips: float, max_risk_pips: f
     that (0.3 and 3.0 pips of room), so the check is made from the fill price only.
     """
     fill = entry_price(c.side, c.entry_low, c.entry_high)
-    risk = pips(fill, c.stop)
-    reward = pips(fill, c.tp1)
+    risk = pips(fill, c.stop, pip)
+    reward = pips(fill, c.tp1, pip)
     if not (min_risk_pips <= risk <= max_risk_pips):
         return False
     if risk <= 0 or reward < risk:
@@ -456,8 +459,13 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
                   "note": f"M15 displacement {disp['dir']}" if disp else "без displacement"})
 
     atr15 = frames["M15"].atr
-    vol = 10 if 0.00045 <= atr15 <= 0.0022 else 6 if atr15 > 0.0003 else 0
-    parts.append({"label": "Волатильність", "points": vol, "max": 10, "note": f"ATR M15 {atr15 / PIP:.1f} pips"})
+    # 2.9.4: the normal-volatility band is in the symbol's own pips (4.5-22 pips
+    # of EUR/USD = 45-220 points of BTC with k=10), otherwise BTC/ETH/Nasdaq would
+    # always fall into the 6-point branch.
+    _inst = instrument(getattr(snap, "symbol", ""))
+    _unit = _inst.pip * _inst.k / PIP
+    vol = 10 if 0.00045 * _unit <= atr15 <= 0.0022 * _unit else 6 if atr15 > 0.0003 * _unit else 0
+    parts.append({"label": "Волатильність", "points": vol, "max": 10, "note": f"ATR M15 {atr15 / _inst.pip:.1f} pips"})
 
     # The last CLOSED M5 bar, the same bar the pattern was detected on. Reading the
     # forming bar here let a quiet open look like a spike (or hide a real one) that
@@ -471,7 +479,7 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
                   "max": 10, "note": news.level})
 
     spread = snap.quote.spread_pips if snap.quote else 99
-    parts.append({"label": "Spread", "points": 5 if spread <= 1.2 else 3 if spread <= cfg.max_spread_pips else 0,
+    parts.append({"label": "Spread", "points": 5 if spread <= cfg.assumed_spread_pips else 3 if spread <= cfg.max_spread_pips else 0,
                   "max": 5, "note": f"{spread} pips (припущений)"})
 
     # An obstacle is a liquidity level BETWEEN the entry and TP1, in the direction of
@@ -480,9 +488,9 @@ def score_candidate(c: Candidate, frames: dict[str, Frame], snap: Snapshot, sess
     # BUY was "blocked" by supports left behind and never by resistance in front.
     room = abs(c.tp1 - c.trigger)
     if bull:
-        blocked = any(c.trigger + 0.0001 < lvl < c.trigger + room * 0.6 for lvl in above)
+        blocked = any(c.trigger + _inst.pip < lvl < c.trigger + room * 0.6 for lvl in above)
     else:
-        blocked = any(c.trigger - room * 0.6 < lvl < c.trigger - 0.0001 for lvl in below)
+        blocked = any(c.trigger - room * 0.6 < lvl < c.trigger - _inst.pip for lvl in below)
     parts.append({"label": "Простір до перешкоди", "points": 2 if blocked else 10, "max": 10,
                   "note": "перешкода на шляху до TP1" if blocked else "чистий шлях"})
 
@@ -541,13 +549,15 @@ def evaluate(
     data_cfg,
 ) -> Decision:
     details: list[str] = []
+    _inst = instrument(getattr(snap, "symbol", ""))
+    _pip = _inst.pip
     summary = {
         "bid": snap.quote.bid if snap.quote else None,
         "ask": snap.quote.ask if snap.quote else None,
         "spread": snap.quote.spread_pips if snap.quote else None,
         "h4": frames["H4"].structure if frames.get("H4") else "?",
         "h1": frames["H1"].structure if frames.get("H1") else "?",
-        "atr_m15": round(frames["M15"].atr / PIP, 1) if frames.get("M15") else None,
+        "atr_m15": round(frames["M15"].atr / _pip, 1) if frames.get("M15") else None,
     }
 
     def stop(verdict: str, reason: str) -> Decision:
@@ -575,10 +585,10 @@ def evaluate(
         return stop("BLOCKED", msg)
     if daily_r <= -risk.daily_loss_limit_r:
         return stop("BLOCKED", f"Денний ліміт збитку {risk.daily_loss_limit_r}R досягнуто.")
-    if frames["M15"].atr / PIP > data_cfg.max_atr_m15_pips:
+    if frames["M15"].atr / _pip > data_cfg.max_atr_m15_pips:
         return stop("BLOCKED", "Волатильність надмірна (ATR M15 вище ліміту).")
 
-    raw = detect_setups(snap, frames, levels, data_cfg.min_risk_pips, data_cfg.max_risk_pips)
+    raw = detect_setups(snap, frames, levels, data_cfg.min_risk_pips, data_cfg.max_risk_pips, _pip)
     blocked_setups = {s.strip().upper() for s in str(getattr(risk, "blocked_setups", "")).split(",") if s.strip()}
     if blocked_setups and raw:
         skipped = sorted({c.setup for c in raw if c.setup.upper() in blocked_setups})
@@ -620,7 +630,7 @@ def evaluate(
     if best.rr < risk.min_rr:
         best.grade = "B"
         return stop("NO_TRADE", f"R:R {best.rr} нижче мінімуму {risk.min_rr}.")
-    moved = pips(snap.quote.mid, best.trigger)
+    moved = pips(snap.quote.mid, best.trigger, _pip)
     if moved > max(6, best.risk_pips * 0.45):
         best.grade = "B"
         return stop("NO_TRADE", f"Ціна відійшла на {moved:.1f} pips від тригера — не переслідуємо вхід.")
@@ -645,7 +655,10 @@ def entry_price(side: str, entry_low: float, entry_high: float) -> float:
 
 
 def build_signal(cand: Candidate, snap: Snapshot, session: SessionInfo, risk: Risk, now, symbol: str, news: NewsRisk) -> dict:
-    widened = risk.cost_pips * PIP
+    inst = instrument(symbol)
+    # Cost in the symbol's own pips and scaled by k (cost_pips x k x pip), as costE
+    # in ALSR_BOT.pine. For EUR/USD (pip 0.0001, k 1) this is the old value.
+    widened = risk.cost_pips * inst.k * inst.pip
     stop = cand.stop - widened / 2 if cand.side == "BUY" else cand.stop + widened / 2
     fill = entry_price(cand.side, cand.entry_low, cand.entry_high)
 
@@ -654,8 +667,8 @@ def build_signal(cand: Candidate, snap: Snapshot, session: SessionInfo, risk: Ri
     # so widening one changed no trade at all (1.0 / 1.1 / 1.2 measured identical).
     tp1 = cand.tp1
 
-    risk_pips = pips(fill, stop)
-    reward_pips = pips(fill, tp1)
+    risk_pips = pips(fill, stop, inst.pip)
+    reward_pips = pips(fill, tp1, inst.pip)
     rr = (reward_pips / risk_pips) if risk_pips > 0 else 0.0
     lots = (risk.account_equity * risk.risk_percent / 100) / (risk_pips * 10) if risk_pips > 0 else 0
     return {

@@ -18,7 +18,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from config import PIP, SYMBOL
+from config import PIP, SYMBOL, instrument
 
 TF_SECONDS = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 YAHOO_TF = {"M5": ("5m", "5d"), "M15": ("15m", "1mo"), "H1": ("60m", "3mo"), "H4": ("60m", "1y")}
@@ -103,12 +103,16 @@ class YahooFeed:
             raise FeedError("Yahoo: немає актуальної ціни")
         ts_raw = meta.get("regularMarketTime")
         ts = datetime.fromtimestamp(ts_raw, tz=timezone.utc) if ts_raw else datetime.now(timezone.utc)
-        half = self.assumed_spread_pips * PIP / 2
+        # 2.9.4: the spread is quoted in the symbol's own pips and scaled by k,
+        # the same rule as spreadE in ALSR_BOT.pine (BTC/ETH x10, Nasdaq x4).
+        inst = instrument(self.symbol)
+        spread_pips = self.assumed_spread_pips * inst.k
+        half = spread_pips * inst.pip / 2
         return Quote(
             bid=round(price - half, 5),
             ask=round(price + half, 5),
             mid=float(price),
-            spread_pips=self.assumed_spread_pips,
+            spread_pips=spread_pips,
             ts=ts,
             provider=f"{self.name} · spread припущений",
             live=True,
@@ -245,6 +249,7 @@ class Snapshot:
     quality: Quality
     validator: Quote | None
     generated_at: datetime
+    symbol: str = SYMBOL
 
 
 def build_snapshot(limit: int = 1500, symbol: str = SYMBOL) -> Snapshot:
@@ -260,10 +265,11 @@ def build_snapshot(limit: int = 1500, symbol: str = SYMBOL) -> Snapshot:
 
     validator: Quote | None = None
     deviation: float | None = None
+    inst = instrument(symbol)
     try:
         validator = ReferenceValidator.quote(symbol)
         if quote:
-            deviation = round(abs(quote.mid - validator.mid) / PIP, 1)
+            deviation = round(abs(quote.mid - validator.mid) / inst.pip, 1)
     except Exception as exc:  # noqa: BLE001
         notes.append(f"Звірка ціни недоступна: {exc}")
 
@@ -302,4 +308,5 @@ def build_snapshot(limit: int = 1500, symbol: str = SYMBOL) -> Snapshot:
         quality=Quality(ok=status == "VERIFIED", status=status, notes=notes, quote_age_sec=age, cross_deviation_pips=deviation),
         validator=validator,
         generated_at=datetime.now(timezone.utc),
+        symbol=symbol,
     )

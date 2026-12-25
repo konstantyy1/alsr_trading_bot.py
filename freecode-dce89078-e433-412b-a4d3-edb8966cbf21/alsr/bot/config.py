@@ -2,19 +2,20 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 INTERNAL_TZ = "Europe/Warsaw"
 LONDON_TZ = "Europe/London"
 NY_TZ = "America/New_York"
 
 SYMBOL = os.environ.get("SYMBOL", "EURUSD=X")
-# One service can scan several pairs at once. SYMBOLS is a comma-separated list of
-# Yahoo tickers (e.g. "EURUSD=X,GBPUSD=X"); empty or unset keeps the single SYMBOL.
-# Each pair is traded as its own stream: its own open-setup slot, daily signal
-# allowance and daily loss stop, so the pairs add trades without raising the risk of
-# any single trade. The combined risk of two open positions can be twice one risk.
-SYMBOLS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "").split(",") if s.strip()] or [SYMBOL]
+# 2.9.4: the five instruments the owner asked for on M5 — EUR/USD, gold (COMEX
+# futures, Yahoo has no XAUUSD=X), bitcoin, ether and the Nasdaq 100 index. They are
+# scanned when SYMBOLS is not set; SYMBOLS="A,B,C" still replaces the list, and
+# SYMBOLS="EURUSD=X" keeps the old single-pair mode. Each symbol is its own stream:
+# its own open-setup slot, daily signal allowance and daily loss stop.
+DEFAULT_SYMBOLS = ["EURUSD=X", "GC=F", "BTC-USD", "ETH-USD", "^NDX"]
+SYMBOLS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "").split(",") if s.strip()] or list(DEFAULT_SYMBOLS)
 
 
 def _f(name: str, default: float) -> float:
@@ -255,3 +256,62 @@ def telegram_ready(store) -> bool:
     return bool(ENV.telegram_token and chat_id(store))
 
 PIP = 0.0001
+
+
+@dataclass(frozen=True)
+class Instrument:
+    """Per-symbol pip size and limit multiplier (2.9.4).
+
+    The ALSR numbers — risk 5-35 pips, ATR M15 <= 45 pips, spread/cost 1.2 pips —
+    were calibrated on EUR/USD. Other markets quote in different units: gold moves
+    in dollars (pip 0.1), BTC/ETH and Nasdaq in whole points (pip 1.0) with an ATR
+    tens of times wider, so the same numbers would reject every setup there. `k`
+    multiplies the pip limits, exactly as symK does in indicators/ALSR_BOT.pine.
+
+    HONEST LIMIT: this scaling is an assumption. Nothing here was backtested on
+    gold, BTC, ETH or the Nasdaq — the EUR/USD calibration is the only measured one.
+    """
+    symbol: str
+    pip: float
+    k: float
+    kind: str
+
+
+def instrument(symbol: str | None) -> Instrument:
+    s = str(symbol or "").upper()
+    if "XAU" in s or "GOLD" in s or s.startswith("GC="):
+        return Instrument(s, 0.1, 1.0, "gold")
+    if "BTC" in s or "ETH" in s:
+        return Instrument(s, 1.0, 10.0, "crypto")
+    if "NDX" in s or "NAS" in s or "US100" in s or s.startswith("NQ="):
+        return Instrument(s, 1.0, 4.0, "nasdaq")
+    return Instrument(s, PIP, 1.0, "fx")
+
+
+def pip_for(symbol: str | None) -> float:
+    return instrument(symbol).pip
+
+
+def scale_for(symbol: str | None) -> float:
+    return instrument(symbol).k
+
+
+def pip_of(sig: dict | None) -> float:
+    """Pip size of the instrument a stored signal/trade belongs to."""
+    return instrument((sig or {}).get("symbol")).pip
+
+
+def scaled_data_cfg(cfg: "DataCfg", symbol: str | None) -> "DataCfg":
+    """DataCfg with every pip-denominated limit multiplied by the symbol's k."""
+    k = scale_for(symbol)
+    if k == 1.0:
+        return cfg
+    return replace(
+        cfg,
+        max_spread_pips=cfg.max_spread_pips * k,
+        assumed_spread_pips=cfg.assumed_spread_pips * k,
+        max_cross_deviation_pips=cfg.max_cross_deviation_pips * k,
+        max_atr_m15_pips=cfg.max_atr_m15_pips * k,
+        min_risk_pips=cfg.min_risk_pips * k,
+        max_risk_pips=cfg.max_risk_pips * k,
+    )
